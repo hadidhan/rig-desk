@@ -412,7 +412,7 @@ async function openEntries(entries: ZipEntry[], zipBlob: Blob | null, label?: st
     modelLabel = label || baseName(path).replace(/\.model3\.json$/i, '');
     dirty.physics = false; dirty.expressions.clear(); dirty.removed.clear();
     sourceBlob = zipBlob;
-    tracker.rows = saved.get<MapRow[] | null>(`map:${modelLabel}`, null) || autoMapping(m);
+    tracker.rows = saved.get<MapRow[] | null>(`map2:${modelLabel}`, null) || autoMapping(m);
     fit();
     $('#empty').hidden = true;
     $('#modelName').textContent = modelLabel;
@@ -1074,7 +1074,7 @@ async function renderClip(kind: 'gif' | 'webp' | 'mp4', prog: HTMLElement, statu
 
 // ---- Track ----
 let trackTimer = 0;
-function saveMapping() { if (model) saved.set(`map:${modelLabel}`, tracker.rows); }
+function saveMapping() { if (model) saved.set(`map2:${modelLabel}`, tracker.rows); }
 function buildTrackTab() {
   const b = body('track');
   b.replaceChildren();
@@ -1094,8 +1094,19 @@ function buildTrackTab() {
   const mEL = meter('Eye L'), mER = meter('Eye R'), mMo = meter('Mouth');
   b.append(h('div', { class: 'row' }, dot, state), h('div', { style: 'margin:10px 0 6px' }, tracker.wrap),
     h('div', { class: 'meters' }, mEL.el, mER.el, mMo.el),
-    h('div', { class: 'row wrap', style: 'margin-top:8px' }, btn, h('button', { class: 'btn', onclick: () => { tracker.calibrate(); toast('Neutral pose set. Blink a few times so the eyes learn your range.'); } }, 'Set neutral')),
-    h('p', { class: 'note' }, 'Runs on this tablet; video is not uploaded. Yellow = eyes, green = mouth, red = pupils. If an eye line does not sit on your eye, the model will not blink right: add light on your face or move closer.'),
+    h('div', { class: 'row wrap', style: 'margin-top:8px' }, btn,
+      h('button', { class: 'btn', onclick: () => { tracker.calibrate(); toast('Neutral set: head, gaze and relaxed face. Blink a few times so the eyes learn your range.'); } }, 'Set neutral'),
+      h('button', { class: 'btn', onclick: async (e: any) => {
+        if (!tracker.running) { toast('Start the camera first'); return; }
+        e.target.disabled = true;
+        try { await tracker.reset(); setTimeout(() => tracker.calibrate(), 1200); toast('Tracker reset. Look at the camera with a relaxed face.'); }
+        catch (err: any) { toast(`Reset failed: ${err.message || err}`, true); }
+        e.target.disabled = false;
+      } }, 'Reset tracker')),
+    h('p', { class: 'note' }, 'Runs on this tablet; video is not uploaded. Yellow = eyes, green = mouth, red = pupils. Set neutral: look at the camera with a relaxed face and tap it. If the lines slide off your face, tap Reset tracker.'),
+    h('h2', null, 'Eyes'),
+    chk('Eyes always look at the camera (lock gaze)', 'lockGaze'),
+    h('label', { class: 'field' }, 'Eye contact when the head turns (0 = eyes stay centred, 1 = eyes turn fully back to the camera)', h('input', { type: 'range', min: 0, max: 1, step: 0.05, value: s.eyeContact, oninput: (e: any) => (s.eyeContact = +e.target.value) })),
     h('h2', null, 'Camera'), chk('Zoom the preview to my face', 'focus'), chk('Mirror (like VTube Studio)', 'mirror'), chk('Link eyes (blink together unless one is clearly shut)', 'linkEyes'), chk('Swap eyes', 'swapEyes'),
     h('div', { class: 'chips' }, chk('Flip turn (X)', 'flipX'), chk('Flip nod (Y)', 'flipY'), chk('Flip tilt (Z)', 'flipZ')),
     h('label', { class: 'field', style: 'margin-top:6px' }, 'Smoothing', h('input', { type: 'range', min: 0, max: 0.9, step: 0.05, value: s.smooth, oninput: (e: any) => (s.smooth = +e.target.value) })));

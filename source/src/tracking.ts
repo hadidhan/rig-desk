@@ -10,6 +10,7 @@ const dynImport = new Function('u', 'return import(u)') as (u: string) => Promis
 export interface TrackSettings {
   mirror: boolean; swapEyes: boolean; flipX: boolean; flipY: boolean; flipZ: boolean;
   linkEyes: boolean; focus: boolean; smooth: number;
+  lockGaze: boolean; eyeContact: number;
 }
 
 export interface MapRow { input: string; param: string; inMin: number; inMax: number; outMin: number; outMax: number; }
@@ -44,7 +45,9 @@ export function autoMapping(model: DeskModel): MapRow[] {
     const p = model.params.find((x) => x.id === param);
     if (!p) return;
     const [a, b] = inR || inputRange(input);
-    rows.push({ input, param, inMin: a, inMax: b, outMin: p.min, outMax: p.max });
+    // eye-open params often go past 1 for a wide-eyed look; normal open is the default (usually 1)
+    const outMax = input.startsWith('EyeOpen') ? Math.min(p.max, Math.max(p.def, 1)) : p.max;
+    rows.push({ input, param, inMin: a, inMax: b, outMin: p.min, outMax });
     used.add(param);
   };
   const find = (re: RegExp, not?: RegExp) => model.params.find((p) => !used.has(p.id) && (re.test(p.id) || re.test(p.name)) && !(not && (not.test(p.id) || not.test(p.name))))?.id;
@@ -83,6 +86,12 @@ export class FaceTracker {
   inner: HTMLElement; // video + overlay, transformed to focus on the face
   wrap: HTMLElement;
   private lm: any = null;
+  private vision: any = null;
+  private files: any = null;
+  private lastRaw: Record<string, number> = {};
+  private base: Record<string, number> = {}; // neutral face, subtracted from mouth/cheek/brow shapes
+  private gaze0 = { x: 0, y: 0 };
+  private rawGaze = { x: 0, y: 0 };
   private stream: MediaStream | null = null;
   private lastTime = -1;
   private neutral = { yaw: 0, pitch: 0, roll: 0 };
@@ -94,7 +103,7 @@ export class FaceTracker {
   inputs: Record<string, number> = {};
   outputs = new Map<string, number>(); // param id -> value
   rows: MapRow[] = [];
-  settings: TrackSettings = { mirror: true, swapEyes: false, flipX: false, flipY: false, flipZ: false, linkEyes: true, focus: true, smooth: 0.45 };
+  settings: TrackSettings = { mirror: true, swapEyes: false, flipX: false, flipY: false, flipZ: false, linkEyes: true, focus: true, smooth: 0.45, lockGaze: true, eyeContact: 0.5 };
 
   constructor() {
     this.video = document.createElement('video');
@@ -108,23 +117,37 @@ export class FaceTracker {
 
   async start(onStatus: (s: string) => void) {
     onStatus('Loading face model…');
-    if (!this.lm) {
-      const vision = await dynImport(`${VISION}/vision_bundle.mjs`);
-      const files = await vision.FilesetResolver.forVisionTasks(`${VISION}/wasm`);
-      const opts = (delegate: string) => ({
-        baseOptions: { modelAssetPath: MODEL, delegate },
-        runningMode: 'VIDEO', numFaces: 1,
-        outputFaceBlendshapes: true, outputFacialTransformationMatrixes: true,
-      });
-      try { this.lm = await vision.FaceLandmarker.createFromOptions(files, opts('GPU')); }
-      catch { this.lm = await vision.FaceLandmarker.createFromOptions(files, opts('CPU')); }
-    }
+    if (!this.lm) await this.createLandmarker();
     onStatus('Opening camera…');
     this.stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
     this.video.srcObject = this.stream;
     await this.video.play();
     this.running = true;
     onStatus('Tracking');
+  }
+
+  private async createLandmarker() {
+    if (!this.vision) this.vision = await dynImport(`${VISION}/vision_bundle.mjs`);
+    if (!this.files) this.files = await this.vision.FilesetResolver.forVisionTasks(`${VISION}/wasm`);
+    const opts = (delegate: string) => ({
+      baseOptions: { modelAssetPath: MODEL, delegate },
+      runningMode: 'VIDEO', numFaces: 1,
+      minFaceDetectionConfidence: 0.6, minFacePresenceConfidence: 0.6, minTrackingConfidence: 0.6,
+      outputFaceBlendshapes: true, outputFacialTransformationMatrixes: true,
+    });
+    try { this.lm = await this.vision.FaceLandmarker.createFromOptions(this.files, opts('GPU')); }
+    catch { this.lm = await this.vision.FaceLandmarker.createFromOptions(this.files, opts('CPU')); }
+  }
+
+  /** Throw away the tracker's memory of the face (fixes lines stuck in the wrong place). */
+  async reset() {
+    const old = this.lm;
+    this.lm = null;
+    try { old?.close(); } catch { /* ignore */ }
+    this.inputs = {}; this.lastRaw = {}; this.base = {};
+    this.eyeCal = { l: { lo: 0.08, hi: 0.55 }, r: { lo: 0.08, hi: 0.55 } };
+    this.lastTime = -1;
+    await this.createLandmarker();
   }
 
   stop() {
@@ -135,8 +158,11 @@ export class FaceTracker {
     this.overlay.getContext('2d')?.clearRect(0, 0, this.overlay.width, this.overlay.height);
   }
 
+  /** Look at the camera with a relaxed face, then call this. */
   calibrate() {
     this.neutral = { ...this.raw };
+    this.gaze0 = { ...this.rawGaze };
+    this.base = { ...this.lastRaw };
     this.eyeCal = { l: { lo: 0.08, hi: 0.55 }, r: { lo: 0.08, hi: 0.55 } };
   }
 
@@ -158,7 +184,11 @@ export class FaceTracker {
 
   private compute(bs: any[], mat: number[]) {
     const b: Record<string, number> = {};
-    for (const c of bs) b[c.categoryName] = c.score;
+    for (const c of bs) {
+      this.lastRaw[c.categoryName] = c.score;
+      const b0 = /^eye(Blink|Look)/.test(c.categoryName) ? 0 : Math.min(0.8, this.base[c.categoryName] ?? 0);
+      b[c.categoryName] = clamp((c.score - b0) / (1 - b0), 0, 1);
+    }
     const s = this.settings;
     const deg = 180 / Math.PI;
     this.raw.yaw = Math.atan2(mat[8], mat[10]) * deg;
@@ -179,9 +209,6 @@ export class FaceTracker {
     };
     let eL = eye(L('eyeBlink'), this.eyeCal.l), eR = eye(R('eyeBlink'), this.eyeCal.r);
     if (s.linkEyes && Math.abs(eL - eR) < 0.3) { const a = (eL + eR) / 2; eL = a; eR = a; }
-    const wideL = L('eyeWide'), wideR = R('eyeWide');
-    if (eL > 0.95) eL += wideL * 0.2;
-    if (eR > 0.95) eR += wideR * 0.2;
 
     const smile = ((b.mouthSmileLeft ?? 0) + (b.mouthSmileRight ?? 0)) / 2;
     const frown = ((b.mouthFrownLeft ?? 0) + (b.mouthFrownRight ?? 0)) / 2;
@@ -193,22 +220,33 @@ export class FaceTracker {
     const lowerDown = ((b.mouthLowerDownLeft ?? 0) + (b.mouthLowerDownRight ?? 0)) / 2;
     const stretch = ((b.mouthStretchLeft ?? 0) + (b.mouthStretchRight ?? 0)) / 2;
 
+    // gaze relative to "looking at the camera" captured at Set neutral
+    this.rawGaze = { x: gazeX, y: gazeY };
+    const yawN = (this.raw.yaw - this.neutral.yaw) * m * (s.flipX ? -1 : 1);
+    const pitchN = (this.raw.pitch - this.neutral.pitch) * (s.flipY ? -1 : 1);
+    let eyeX = clamp((gazeX - this.gaze0.x) * m * 1.8, -1, 1);
+    let eyeY = clamp((gazeY - this.gaze0.y) * 1.8, -1, 1);
+    if (s.lockGaze) {
+      // eyes stay on the camera: when the head turns, they turn back by "eye contact"
+      eyeX = clamp((-yawN / 30) * s.eyeContact, -1, 1);
+      eyeY = clamp((-pitchN / 30) * s.eyeContact, -1, 1);
+    }
     const v: Record<string, number> = {
-      FaceAngleX: (this.raw.yaw - this.neutral.yaw) * m * (s.flipX ? -1 : 1),
-      FaceAngleY: (this.raw.pitch - this.neutral.pitch) * (s.flipY ? -1 : 1),
+      FaceAngleX: yawN,
+      FaceAngleY: pitchN,
       FaceAngleZ: (this.raw.roll - this.neutral.roll) * m * (s.flipZ ? -1 : 1),
       EyeOpenLeft: eL, EyeOpenRight: eR,
-      EyeX: clamp(gazeX * -m * 1.6, -1, 1), EyeY: clamp(gazeY * 1.6, -1, 1),
+      EyeX: eyeX, EyeY: eyeY,
       EyeSquintLeft: L('eyeSquint'), EyeSquintRight: R('eyeSquint'),
       MouthOpen: clamp(jaw * 1.6 - (b.mouthClose ?? 0) * 0.8 + lowerDown * 0.3, 0, 1),
       MouthSmile: clamp((smile - frown) * 1.8, -1, 1),
       JawOpen: clamp(jaw * 1.4, 0, 1),
       MouthX: clamp(((b.mouthRight ?? 0) - (b.mouthLeft ?? 0)) * 2 * m, -1, 1),
       MouthFunnel: clamp((b.mouthFunnel ?? 0) * 1.6, 0, 1),
-      MouthPuckerWiden: clamp(stretch * 2 + smile * 0.6 - (b.mouthPucker ?? 0) * 1.6, -1, 1),
-      MouthPressLipOpen: clamp((upperUp + lowerDown) * 1.5 - press * 2 - (b.mouthRollLower ?? 0), -1, 1),
-      MouthShrug: clamp(((b.mouthShrugUpper ?? 0) + (b.mouthShrugLower ?? 0)) * 0.9, 0, 1),
-      CheekPuff: clamp((b.cheekPuff ?? 0) * 2, 0, 1),
+      MouthPuckerWiden: clamp((stretch + smile * 0.4) * 2 - ((b.mouthPucker ?? 0) * 2.2 + (b.mouthFunnel ?? 0) * 0.6), -1, 1),
+      MouthPressLipOpen: clamp((upperUp + lowerDown) * 1.8 - press * 2.5 - (b.mouthRollLower ?? 0) - (b.mouthRollUpper ?? 0), -1, 1),
+      MouthShrug: clamp(((b.mouthShrugUpper ?? 0) + (b.mouthShrugLower ?? 0)) * 1.6, 0, 1),
+      CheekPuff: clamp((b.cheekPuff ?? 0) * 5, 0, 1),
       BrowLeftY: clamp((b.browInnerUp ?? 0) * 0.6 + L('browOuterUp') - L('browDown'), -1, 1),
       BrowRightY: clamp((b.browInnerUp ?? 0) * 0.6 + R('browOuterUp') - R('browDown'), -1, 1),
       BrowInnerUp: b.browInnerUp ?? 0,

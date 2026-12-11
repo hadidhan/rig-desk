@@ -140,6 +140,8 @@ function loop(now: number) {
   if (model) {
     if (tracker.running) tracker.step(model); else model.tracking = null;
     model.update(dt);
+  } else if (tracker.running) {
+    tracker.step(null);
   }
   drawFrame();
   if (live) live.capture(now);
@@ -1099,8 +1101,9 @@ function buildTrackTab() {
   const s = tracker.settings;
   const dot = h('span', { class: 'dot' + (tracker.running ? (tracker.faceFound ? ' ok' : ' bad') : '') });
   const state = h('span', null, tracker.running ? 'Tracking' : 'Camera off');
-  const btn = h('button', { class: 'btn primary' }, tracker.running ? 'Stop camera' : 'Start camera');
+  const btn = h('button', { class: 'btn primary' }, tracker.running && tracker.source === 'camera' ? 'Stop camera' : 'Start camera');
   btn.onclick = async () => {
+    if (tracker.source === 'ifm') { tracker.disconnectIfm(); tracker.source = 'camera'; }
     if (tracker.running) { tracker.stop(); if (model) model.tracking = null; btn.textContent = 'Start camera'; state.textContent = 'Camera off'; return; }
     btn.disabled = true;
     try { await tracker.start((t) => (state.textContent = t)); btn.textContent = 'Stop camera'; setTimeout(() => tracker.calibrate(), 1500); }
@@ -1110,8 +1113,48 @@ function buildTrackTab() {
   const chk = (label: string, key: keyof typeof s) => h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: !!s[key], onchange: (e: any) => { (s as any)[key] = e.target.checked; saved.set('track', s); } }), label);
   const meter = (label: string) => { const i = h('i'); return { el: h('div', { class: 'meter' }, h('span', null, label), h('div', { class: 'progress' }, i)), i }; };
   const mEL = meter('Eye L'), mER = meter('Eye R'), mMo = meter('Mouth'), mPuff = meter('Cheek puff'), mTon = meter('Tongue out');
-  b.append(h('div', { class: 'row' }, dot, state), h('div', { style: 'margin:10px 0 6px' }, tracker.wrap),
-    h('div', { class: 'meters' }, mEL.el, mER.el, mMo.el, mPuff.el, mTon.el),
+  // ---- source: this device's camera, or iFacialMocap through the bridge ----
+  const ifm = saved.get('ifm', { addr: '127.0.0.1:8766', ip: '' });
+  const srcChips = h('div', { class: 'chips' });
+  const camBox = h('div'), ifmBox = h('div');
+  const setSource = (src: 'camera' | 'ifm') => {
+    srcChips.querySelectorAll('.chip').forEach((c) => c.classList.toggle('on', (c as HTMLElement).dataset.src === src));
+    camBox.hidden = src !== 'camera'; ifmBox.hidden = src !== 'ifm';
+  };
+  for (const [label, src] of [['This camera', 'camera'], ['iFacialMocap', 'ifm']] as const) {
+    srcChips.append(h('button', { class: 'chip', 'data-src': src, onclick: () => setSource(src) }, label));
+  }
+  const ipIn = h('input', { type: 'text', inputMode: 'decimal', placeholder: 'e.g. 192.168.43.120', value: ifm.ip });
+  const addrIn = h('input', { type: 'text', value: ifm.addr });
+  const ifmState = h('div', { class: 'note' }, tracker.ifmInfo.connected ? 'Bridge connected' : 'Not connected');
+  const ifmBtn = h('button', { class: 'btn primary' }, tracker.ifmInfo.connected ? 'Disconnect' : 'Connect');
+  ifmBtn.onclick = () => {
+    if (tracker.ifmInfo.connected) { tracker.disconnectIfm(); if (model) model.tracking = null; ifmBtn.textContent = 'Connect'; ifmState.textContent = 'Not connected'; return; }
+    if (tracker.source === 'camera' && tracker.running) { tracker.stop(); btn.textContent = 'Start camera'; }
+    const conf = { addr: addrIn.value.trim() || '127.0.0.1:8766', ip: ipIn.value.trim() };
+    saved.set('ifm', conf);
+    tracker.connectIfm(conf.addr, conf.ip, (t) => { ifmState.textContent = t; ifmBtn.textContent = tracker.ifmInfo.connected ? 'Disconnect' : 'Connect'; });
+    setTimeout(() => tracker.calibrate(), 2500);
+  };
+  const bridgeUrl = new URL('bridge/rigdesk_bridge.py', location.href).href;
+  ifmBox.append(
+    h('p', { class: 'note' }, 'Use the iPad (Face ID) as the camera: full ARKit tracking with tongue and cheek puff. Rig Desk runs here on the phone.'),
+    h('div', { class: 'grid2' }, h('label', { class: 'field' }, 'iPad IP (shown in iFacialMocap)', ipIn), h('label', { class: 'field' }, 'Bridge address', addrIn)),
+    h('div', { class: 'row wrap', style: 'margin-top:8px' }, ifmBtn, h('button', { class: 'btn', onclick: () => { tracker.calibrate(); toast('Neutral set'); } }, 'Set neutral')),
+    ifmState,
+    h('details', { class: 'ps', open: !tracker.ifmInfo.connected }, h('summary', null, 'First-time setup (Android)'),
+      h('ol', { class: 'inner guide' },
+        h('li', null, 'Install Termux from F-Droid or Google Play.'),
+        h('li', null, 'In Termux, run once: pkg install python curl'),
+        h('li', null, 'Download the bridge: curl -O ' + bridgeUrl),
+        h('li', null, 'Start it: python rigdesk_bridge.py (keep Termux running; in its notification, tap "Acquire wakelock").'),
+        h('li', null, 'Turn on the phone hotspot and join it with the iPad. Open iFacialMocap on the iPad and note the IP it shows.'),
+        h('li', null, 'Back here: type that IP, tap Connect. If Chrome asks to allow access to devices on your network, allow it.'),
+        h('li', null, 'Next time: open Termux, run python rigdesk_bridge.py, then Connect.'))));
+  setSource(tracker.source);
+  const meters = h('div', { class: 'meters', style: 'margin-top:10px' }, mEL.el, mER.el, mMo.el, mPuff.el, mTon.el);
+  b.append(h('div', { class: 'row' }, h('strong', { class: 'grow' }, 'Tracking source'), srcChips), ifmBox, camBox, meters);
+  camBox.append(h('div', { class: 'row', style: 'margin-top:8px' }, dot, state), h('div', { style: 'margin:10px 0 6px' }, tracker.wrap),
     h('div', { class: 'row wrap', style: 'margin-top:8px' }, btn,
       h('button', { class: 'btn', onclick: () => { tracker.calibrate(); toast('Neutral set: head, gaze and relaxed face. Blink a few times so the eyes learn your range.'); } }, 'Set neutral'),
       h('button', { class: 'btn', onclick: async (e: any) => {
@@ -1125,10 +1168,11 @@ function buildTrackTab() {
     h('h2', null, 'Cheek puff and tongue'),
     h('p', { class: 'note' }, 'The face tracker cannot see these well, so Rig Desk measures them itself. Teach it once: tap a button, then hold the pose for 2–3 seconds while looking at the camera.'),
     h('div', { class: 'row wrap' }, teachBtn('puff', 'Teach cheek puff', 'Puff your cheeks and hold…'), teachBtn('tongue', 'Teach tongue out', 'Stick your tongue out and hold…')),
-    h('h2', null, 'Eyes'),
+    h('h2', null, 'Camera'), chk('Zoom the preview to my face', 'focus'));
+  b.append(h('h2', null, 'Eyes'),
     chk('Eyes always look at the camera (lock gaze)', 'lockGaze'),
     h('label', { class: 'field' }, 'Eye contact when the head turns (0 = eyes stay centred, 1 = eyes turn fully back to the camera)', h('input', { type: 'range', min: 0, max: 1, step: 0.05, value: s.eyeContact, oninput: (e: any) => (s.eyeContact = +e.target.value) })),
-    h('h2', null, 'Camera'), chk('Zoom the preview to my face', 'focus'), chk('Mirror (like VTube Studio)', 'mirror'), chk('Link eyes (blink together unless one is clearly shut)', 'linkEyes'), chk('Swap eyes', 'swapEyes'),
+    h('h2', null, 'Direction'), chk('Mirror (like VTube Studio)', 'mirror'), chk('Link eyes (blink together unless one is clearly shut)', 'linkEyes'), chk('Swap eyes', 'swapEyes'),
     h('div', { class: 'chips' }, chk('Flip turn (X)', 'flipX'), chk('Flip nod (Y)', 'flipY'), chk('Flip tilt (Z)', 'flipZ')),
     h('label', { class: 'field', style: 'margin-top:6px' }, 'Smoothing', h('input', { type: 'range', min: 0, max: 0.9, step: 0.05, value: s.smooth, oninput: (e: any) => (s.smooth = +e.target.value) })));
 
@@ -1165,6 +1209,7 @@ function buildTrackTab() {
   trackTimer = window.setInterval(() => {
     if (activeTab !== 'track') return;
     dot.className = 'dot' + (tracker.running ? (tracker.faceFound ? ' ok' : ' bad') : '');
+    if (tracker.source === 'ifm' && tracker.ifmInfo.connected) ifmState.textContent = tracker.ifmInfo.rate ? `Receiving iFacialMocap: ${tracker.ifmInfo.rate} frames/s` : `Bridge connected, waiting for iFacialMocap…${tracker.ifmInfo.ips.length ? ' (this phone: ' + tracker.ifmInfo.ips.join(', ') + ')' : ''}`;
     const inp = tracker.inputs;
     mPuff.i.style.width = `${(inp.CheekPuff ?? 0) * 100}%`; mTon.i.style.width = `${(inp.TongueOut ?? 0) * 100}%`;
     mEL.i.style.width = `${(inp.EyeOpenLeft ?? 0) * 100}%`; mER.i.style.width = `${(inp.EyeOpenRight ?? 0) * 100}%`; mMo.i.style.width = `${(inp.MouthOpen ?? 0) * 100}%`;
@@ -1180,4 +1225,4 @@ function buildTrackTab() {
 
 buildAll();
 renderRecent();
-(window as any).__rigdesk = { get model() { return model; }, readJson };
+(window as any).__rigdesk = { get model() { return model; }, readJson, tracker };

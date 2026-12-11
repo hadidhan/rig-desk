@@ -31,7 +31,7 @@ export const INPUTS: [string, number, number, string][] = [
   ['BrowLeftY', -1, 1, 'Left brow'], ['BrowRightY', -1, 1, 'Right brow'], ['BrowInnerUp', 0, 1, 'Inner brows up'],
   ['BrowAngryLeft', 0, 1, 'Left brow down'], ['BrowAngryRight', 0, 1, 'Right brow down'],
 ];
-export const BLENDSHAPES = ['browDownLeft', 'browDownRight', 'browInnerUp', 'browOuterUpLeft', 'browOuterUpRight', 'cheekPuff', 'cheekSquintLeft', 'cheekSquintRight', 'eyeBlinkLeft', 'eyeBlinkRight', 'eyeLookDownLeft', 'eyeLookDownRight', 'eyeLookInLeft', 'eyeLookInRight', 'eyeLookOutLeft', 'eyeLookOutRight', 'eyeLookUpLeft', 'eyeLookUpRight', 'eyeSquintLeft', 'eyeSquintRight', 'eyeWideLeft', 'eyeWideRight', 'jawForward', 'jawLeft', 'jawOpen', 'jawRight', 'mouthClose', 'mouthDimpleLeft', 'mouthDimpleRight', 'mouthFrownLeft', 'mouthFrownRight', 'mouthFunnel', 'mouthLeft', 'mouthLowerDownLeft', 'mouthLowerDownRight', 'mouthPressLeft', 'mouthPressRight', 'mouthPucker', 'mouthRight', 'mouthRollLower', 'mouthRollUpper', 'mouthShrugLower', 'mouthShrugUpper', 'mouthSmileLeft', 'mouthSmileRight', 'mouthStretchLeft', 'mouthStretchRight', 'mouthUpperUpLeft', 'mouthUpperUpRight', 'noseSneerLeft', 'noseSneerRight'];
+export const BLENDSHAPES = ['browDownLeft', 'browDownRight', 'browInnerUp', 'browOuterUpLeft', 'browOuterUpRight', 'cheekPuff', 'cheekSquintLeft', 'cheekSquintRight', 'eyeBlinkLeft', 'eyeBlinkRight', 'eyeLookDownLeft', 'eyeLookDownRight', 'eyeLookInLeft', 'eyeLookInRight', 'eyeLookOutLeft', 'eyeLookOutRight', 'eyeLookUpLeft', 'eyeLookUpRight', 'eyeSquintLeft', 'eyeSquintRight', 'eyeWideLeft', 'eyeWideRight', 'jawForward', 'jawLeft', 'jawOpen', 'jawRight', 'mouthClose', 'mouthDimpleLeft', 'mouthDimpleRight', 'mouthFrownLeft', 'mouthFrownRight', 'mouthFunnel', 'mouthLeft', 'mouthLowerDownLeft', 'mouthLowerDownRight', 'mouthPressLeft', 'mouthPressRight', 'mouthPucker', 'mouthRight', 'mouthRollLower', 'mouthRollUpper', 'mouthShrugLower', 'mouthShrugUpper', 'mouthSmileLeft', 'mouthSmileRight', 'mouthStretchLeft', 'mouthStretchRight', 'mouthUpperUpLeft', 'mouthUpperUpRight', 'noseSneerLeft', 'noseSneerRight', 'tongueOut'];
 
 export function inputRange(name: string): [number, number] {
   const f = INPUTS.find((x) => x[0] === name);
@@ -107,6 +107,11 @@ export class FaceTracker {
   private eyeCal = { l: { lo: 0.08, hi: 0.55 }, r: { lo: 0.08, hi: 0.55 } };
   private focus = { s: 1, x: 0, y: 0 };
   running = false;
+  source: 'camera' | 'ifm' = 'camera';
+  // iFacialMocap through the Termux bridge
+  private ws: WebSocket | null = null;
+  private ifmPacket: string | null = null;
+  ifmInfo = { connected: false, ips: [] as string[], rate: 0, count: 0, t0: 0, last: 0 };
   faceFound = false;
   inputs: Record<string, number> = {};
   outputs = new Map<string, number>(); // param id -> value
@@ -177,7 +182,14 @@ export class FaceTracker {
 
   /** Call every frame; fills model.tracking from the mapping table. */
   step(model: DeskModel | null) {
-    if (!this.running || !this.lm || !model) return;
+    if (this.source === 'ifm') {
+      if (!this.running) return;
+      if (this.ifmPacket) { const p = this.ifmPacket; this.ifmPacket = null; this.fromIfm(p); }
+      if (performance.now() - this.ifmInfo.last > 1500) { this.ifmInfo.rate = 0; this.faceFound = false; }
+      if (model) this.apply(model);
+      return;
+    }
+    if (!model || !this.running || !this.lm) return;
     if (this.video.readyState >= 2 && this.video.currentTime !== this.lastTime) {
       this.lastTime = this.video.currentTime;
       const res = this.lm.detectForVideo(this.video, performance.now());
@@ -193,17 +205,83 @@ export class FaceTracker {
   }
 
   private compute(bs: any[], mat: number[]) {
+    const raw: Record<string, number> = {};
+    for (const c of bs) raw[c.categoryName] = c.score;
+    const deg = 180 / Math.PI;
+    this.core(raw, Math.atan2(mat[8], mat[10]) * deg, Math.asin(Math.max(-1, Math.min(1, mat[9]))) * deg, Math.atan2(mat[1], mat[0]) * deg, false);
+  }
+
+  /** iFacialMocap v2 text: "name&0-100|...|=head#rx,ry,rz,tx,ty,tz|rightEye#x,y,z|leftEye#x,y,z|" */
+  private fromIfm(text: string) {
+    const raw: Record<string, number> = {};
+    let rx = 0, ry = 0, rz = 0;
+    for (const part0 of text.split('|')) {
+      const part = part0.trim();
+      if (!part) continue;
+      if (part.startsWith('=head#')) {
+        const c = part.slice(6).split(',').map(Number);
+        rx = c[0] || 0; ry = c[1] || 0; rz = c[2] || 0;
+      } else if (!part.includes('#') && (part.includes('&') || /-\d/.test(part))) {
+        const k = part.includes('&') ? part.indexOf('&') : part.lastIndexOf('-');
+        let name = part.slice(0, k);
+        const v = parseFloat(part.slice(k + 1)) / 100;
+        if (name.endsWith('_L')) name = name.slice(0, -2) + 'Left';
+        else if (name.endsWith('_R')) name = name.slice(0, -2) + 'Right';
+        if (!isNaN(v)) raw[name] = v;
+      }
+    }
+    if (!Object.keys(raw).length) return;
+    this.faceFound = true;
+    const i = this.ifmInfo;
+    i.count++;
+    const now = performance.now();
+    i.last = now;
+    if (now - i.t0 > 1000) { i.rate = Math.round((i.count * 1000) / (now - i.t0 || 1)); i.count = 0; i.t0 = now; }
+    // ARKit: +y turns to the person's left (same as the camera path), +x looks down
+    this.core(raw, ry, -rx, rz, true);
+  }
+
+  connectIfm(address: string, ipadIp: string, onStatus: (s: string) => void) {
+    this.disconnectIfm();
+    this.source = 'ifm';
+    let ws: WebSocket;
+    try { ws = new WebSocket(`ws://${address}`); }
+    catch (e: any) { onStatus(`Cannot open ws://${address}: ${e.message || e}`); return; }
+    this.ws = ws;
+    onStatus('Connecting to the bridge…');
+    ws.onopen = () => {
+      this.ifmInfo.connected = true; this.running = true;
+      ws.send(JSON.stringify({ cmd: 'start', ip: ipadIp }));
+      onStatus(ipadIp ? `Bridge connected. Asking ${ipadIp} for face data…` : 'Bridge connected. Waiting for iFacialMocap…');
+    };
+    ws.onmessage = (e) => {
+      const t = typeof e.data === 'string' ? e.data : '';
+      if (t.startsWith('{')) { try { const j = JSON.parse(t); if (j.ips) this.ifmInfo.ips = j.ips; } catch { /* not json */ } return; }
+      this.ifmPacket = t;
+    };
+    ws.onerror = () => onStatus(`No bridge at ${address}. Is the bridge running in Termux?`);
+    ws.onclose = () => {
+      if (this.ws === ws) { this.ws = null; this.running = false; this.ifmInfo.connected = false; this.faceFound = false; onStatus('Bridge disconnected'); }
+    };
+  }
+
+  disconnectIfm() {
+    const ws = this.ws;
+    this.ws = null;
+    if (ws) { try { ws.close(); } catch { /* ignore */ } }
+    this.ifmInfo.connected = false;
+    if (this.source === 'ifm') { this.running = false; this.faceFound = false; }
+  }
+
+  private core(rawIn: Record<string, number>, yaw: number, pitch: number, roll: number, arkit: boolean) {
     const b: Record<string, number> = {};
-    for (const c of bs) {
-      this.lastRaw[c.categoryName] = c.score;
-      const b0 = /^eye(Blink|Look)/.test(c.categoryName) ? 0 : Math.min(0.8, this.base[c.categoryName] ?? 0);
-      b[c.categoryName] = clamp((c.score - b0) / (1 - b0), 0, 1);
+    for (const [name, score] of Object.entries(rawIn)) {
+      this.lastRaw[name] = score;
+      const b0 = /^eye(Blink|Look)/.test(name) ? 0 : Math.min(0.8, this.base[name] ?? 0);
+      b[name] = clamp((score - b0) / (1 - b0), 0, 1);
     }
     const s = this.settings;
-    const deg = 180 / Math.PI;
-    this.raw.yaw = Math.atan2(mat[8], mat[10]) * deg;
-    this.raw.pitch = Math.asin(Math.max(-1, Math.min(1, mat[9]))) * deg;
-    this.raw.roll = Math.atan2(mat[1], mat[0]) * deg;
+    this.raw.yaw = yaw; this.raw.pitch = pitch; this.raw.roll = roll;
     const m = s.mirror ? -1 : 1;
     const swap = s.mirror !== s.swapEyes; // model's left eye = person's right eye in mirror view
     const L = (a: string) => b[(swap ? a + 'Right' : a + 'Left')] ?? 0;
@@ -256,8 +334,9 @@ export class FaceTracker {
       MouthPuckerWiden: clamp((stretch + smile * 0.4) * 2 - ((b.mouthPucker ?? 0) * 2.2 + (b.mouthFunnel ?? 0) * 0.6), -1, 1),
       MouthPressLipOpen: clamp((upperUp + lowerDown) * 1.8 - press * 2.5 - (b.mouthRollLower ?? 0) - (b.mouthRollUpper ?? 0), -1, 1),
       MouthShrug: clamp(((b.mouthShrugUpper ?? 0) + (b.mouthShrugLower ?? 0)) * 1.6, 0, 1),
-      CheekPuff: clamp(Math.max((b.cheekPuff ?? 0) * 5, (this.extra.puff - this.extra0.puff) * s.puffGain) - jaw * 2, 0, 1),
-      TongueOut: clamp((this.extra.tongue - this.extra0.tongue) * s.tongueGain, 0, 1),
+      // ARKit (iFacialMocap) measures these itself; the web camera needs our own detectors
+      CheekPuff: arkit ? clamp((b.cheekPuff ?? 0) * 1.6, 0, 1) : clamp(Math.max((b.cheekPuff ?? 0) * 5, (this.extra.puff - this.extra0.puff) * s.puffGain) - jaw * 2, 0, 1),
+      TongueOut: arkit ? clamp((b.tongueOut ?? 0) * 1.4, 0, 1) : clamp((this.extra.tongue - this.extra0.tongue) * s.tongueGain, 0, 1),
       BrowLeftY: clamp((b.browInnerUp ?? 0) * 0.6 + L('browOuterUp') - L('browDown'), -1, 1),
       BrowRightY: clamp((b.browInnerUp ?? 0) * 0.6 + R('browOuterUp') - R('browDown'), -1, 1),
       BrowInnerUp: b.browInnerUp ?? 0,

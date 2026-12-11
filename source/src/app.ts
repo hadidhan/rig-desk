@@ -80,7 +80,6 @@ let modelLabel = '';
 let sourceBlob: Blob | null = null;
 const view = { z: 1, tx: 0, ty: 0 };
 let paused = false; // clip rendering owns the GL canvas
-let dragMode: 'look' | 'move' = 'move';
 const dirty = { physics: false, expressions: new Set<string>(), removed: new Set<string>() };
 
 function resize() {
@@ -148,7 +147,7 @@ requestAnimationFrame(loop);
 // ---------- pointer: look / pan / pinch ----------
 const pts = new Map<number, { x: number; y: number }>();
 let pinch: { d: number; cx: number; cy: number } | null = null;
-let lastTap = 0, tapStart = { x: 0, y: 0 }, moved = false;
+let lastTap = 0, tapStart = { x: 0, y: 0 }, moved = false, wasPinch = false;
 function local(e: PointerEvent) { const r = stage.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; }
 function lookAt(p: { x: number; y: number }) {
   const r = stage.getBoundingClientRect();
@@ -164,9 +163,9 @@ stage.addEventListener('pointerdown', (e) => {
     if (t - lastTap < 300 && Math.hypot(p.x - tapStart.x, p.y - tapStart.y) < 24) { fit(); lastTap = 0; }
     else lastTap = t;
     tapStart = p; moved = false;
-    if (dragMode === 'look' && e.button === 0) lookAt(p);
+    if (e.button === 0) lookAt(p); // press and hold: the model follows your finger / cursor
   }
-  if (pts.size === 2) { model?.setLookTarget(0, 0); pinch = pinchState(); }
+  if (pts.size === 2) { model?.setLookTarget(0, 0); pinch = pinchState(); wasPinch = true; }
 });
 function pinchState() {
   const [a, b] = [...pts.values()];
@@ -185,14 +184,15 @@ stage.addEventListener('pointermove', (e) => {
     view.tx += (2 * (n.cx - pinch.cx)) / H; view.ty -= (2 * (n.cy - pinch.cy)) / H;
     pinch = n;
   } else if (pts.size === 1) {
-    if (dragMode === 'move' || e.buttons & 6) { view.tx += (2 * (p.x - prev.x)) / H; view.ty -= (2 * (p.y - prev.y)) / H; }
-    else lookAt(p);
+    // right or middle mouse button moves the model; one finger / left button makes it look
+    if (e.pointerType === 'mouse' && e.buttons & 6) { view.tx += (2 * (p.x - prev.x)) / H; view.ty -= (2 * (p.y - prev.y)) / H; }
+    else if (!wasPinch) lookAt(p);
   }
 });
 const up = (e: PointerEvent) => {
   pts.delete(e.pointerId);
   if (pts.size < 2) pinch = null;
-  if (!pts.size) { model?.setLookTarget(0, 0); if (moved) lastTap = 0; }
+  if (!pts.size) { model?.setLookTarget(0, 0); wasPinch = false; if (moved) lastTap = 0; }
 };
 stage.addEventListener('pointerup', up);
 stage.addEventListener('pointercancel', up);
@@ -208,7 +208,6 @@ function zoomAt(sx: number, sy: number, k: number) {
 }
 
 $('#hudFit').onclick = fit;
-$('#hudDrag').onclick = () => { dragMode = dragMode === 'look' ? 'move' : 'look'; $('#hudDrag').textContent = `Drag: ${dragMode === 'look' ? 'Look' : 'Move'}`; toast(dragMode === 'look' ? 'Dragging now makes the model look at your finger' : 'Dragging now moves the model. Pinch to zoom.'); };
 const BGS = ['bg-checker', 'bg-white', 'bg-black', 'bg-green'];
 let bgIndex = 0;
 $('#hudBg').onclick = () => { stage.classList.remove(BGS[bgIndex]); bgIndex = (bgIndex + 1) % BGS.length; stage.classList.add(BGS[bgIndex]); };
@@ -316,7 +315,7 @@ $('#btnHelp').onclick = () => modal((close) => {
   const sec = (t: string, ...steps: string[]) => h('details', { class: 'ps' }, h('summary', null, t), h('ol', { class: 'inner guide' }, ...steps.map((x) => h('li', null, x))));
   return [h('h3', null, 'How to work in Rig Desk'),
     h('p', { class: 'muted' }, 'Rig Desk never changes your original files. Every edit lives in the app until you tap Export revised ZIP.'),
-    sec('Check a model', 'Open the model ZIP (or drop the folder).', 'Params: drag sliders to test every deformer. Pinned sliders stay put; tap Pin to release.', 'Parts: hide parts to look for holes or clipping.', 'Physics → Shake test: sways the head so hair and accessories move.'),
+    sec('Check a model', 'Open the model ZIP (or drop the folder).', 'Params: drag sliders to test every deformer. Pinned sliders stay put; tap Pin to release.', 'Parts: hide parts to look for holes or clipping.', 'Physics → Shake test: sways the head so hair and accessories move.', 'On the stage: press and hold (one finger or left click) and the model follows. Two fingers, or right-click drag, move the model; pinch or mouse wheel to zoom; double-tap to reset.'),
     sec('Fix physics that feels wrong', 'Open Physics and expand the group, e.g. "Hair Front".', 'Too stiff → raise Mobility a little (0.9 → 0.95). Too floppy → lower it.', 'Swing too slow → lower Delay. Too fast → raise Delay.', 'Moves too little → raise the output Scale. Too much → lower it.', 'Run Shake test after each change. Reset to original if lost.', 'Model tab → Export revised ZIP. Send that ZIP to the client.'),
     sec('Add or fix an expression', 'Params: drag the sliders for the look you want (they become pinned).', 'Motion → New from pinned sliders, give it a name.', 'Edit expression: change values, blend (Add / Multiply / Overwrite) and fade times.', 'Export revised ZIP: the expression is added to model3.json.'),
     sec('Toggles', 'Motion → Toggles, or the Toggles button on the stage.', 'Expressions can be stacked as toggles, like VTube Studio hotkeys.', 'Tap ★ on any parameter in Params to show it as a switch.'),
@@ -910,7 +909,7 @@ function buildRecordTab() {
   };
   const sel = (key: 'size' | 'fps', vals: number[], suffix: string) => h('select', { onchange: (e: any) => { (rec as any)[key] = +e.target.value; updateFrameOverlay(); } }, ...vals.map((v) => h('option', { value: v, selected: (rec as any)[key] === v }, `${v}${suffix}`)));
   b.append(h('h2', null, 'Frame'), chipSet([['Screen', 'canvas'], ['1:1', '1:1'], ['9:16', '9:16'], ['16:9', '16:9'], ['4:5', '4:5']], 'aspect'),
-    h('p', { class: 'note' }, 'Move and zoom the model inside the yellow frame. Two fingers to move, pinch to zoom.'),
+    h('p', { class: 'note' }, 'Move and zoom the model inside the yellow frame: two fingers (or right-click drag) to move, pinch or wheel to zoom.'),
     h('div', { class: 'grid2' }, h('label', { class: 'field' }, 'Long edge', sel('size', [360, 480, 720, 1080], ' px')), h('label', { class: 'field' }, 'Frame rate', sel('fps', [12, 15, 24, 30, 60], ' fps'))));
   const color = h('input', { type: 'color', value: rec.color, oninput: (e: any) => (rec.color = e.target.value) });
   const bgOpts: [string, string][] = [['Transparent', 'transparent'], ['Colour', 'color']];

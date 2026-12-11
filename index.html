@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<title>Rig Desk</title>
+<meta name="description" content="Open, check and revise Live2D models on a tablet: parameters, parts, motions, expressions, physics, face tracking, and GIF / WebP / MP4 export.">
+<meta name="theme-color" content="#16171a">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+  <header class="top">
+    <div class="brand"><img src="icon.svg" alt="" width="26" height="26"><span>Rig Desk</span></div>
+    <div class="model-name" id="modelName">No model open</div>
+    <div class="top-actions">
+      <button id="btnOpen" class="btn primary">Open</button>
+      <button id="btnExport" class="btn" disabled>Export ZIP</button>
+    </div>
+  </header>
+  <main>
+    <section id="stage" class="bg-checker">
+      <canvas id="gl"></canvas>
+      <div id="frame" hidden><span id="frameLabel"></span></div>
+      <div id="empty">
+        <div class="empty-card">
+          <h1>Open a Live2D model</h1>
+          <p>Pick the model's ZIP (the folder with <code>.model3.json</code>, <code>.moc3</code> and textures), or several files at once. Everything stays on this device.</p>
+          <div class="row wrap">
+            <button class="btn primary" data-open="zip">Open ZIP</button>
+            <button class="btn" data-open="files">Pick files</button>
+            <button class="btn" data-open="dir">Pick folder</button>
+          </div>
+          <div id="recentEmpty" class="recent"></div>
+          <p id="coreError" class="warn" hidden>The Live2D Cubism Core could not load. Connect to the internet once so the app can save it for offline use, then reload.</p>
+        </div>
+      </div>
+      <div class="hud">
+        <button class="hbtn" id="hudFit" title="Fit model">Fit</button>
+        <button class="hbtn" id="hudDrag" title="What one-finger drag does">Drag: Look</button>
+        <button class="hbtn" id="hudBg" title="Background">BG</button>
+        <span class="fps" id="fps"></span>
+      </div>
+      <div id="drop" hidden>Drop the model here</div>
+    </section>
+    <aside id="panel">
+      <nav class="tabs" id="tabs">
+        <button data-tab="model" class="on">Model</button>
+        <button data-tab="params">Params</button>
+        <button data-tab="parts">Parts</button>
+        <button data-tab="motion">Motion</button>
+        <button data-tab="physics">Physics</button>
+        <button data-tab="record">Record</button>
+        <button data-tab="track">Track</button>
+      </nav>
+      <div class="tab-body" data-body="model"></div>
+      <div class="tab-body" data-body="params" hidden></div>
+      <div class="tab-body" data-body="parts" hidden></div>
+      <div class="tab-body" data-body="motion" hidden></div>
+      <div class="tab-body" data-body="physics" hidden></div>
+      <div class="tab-body" data-body="record" hidden></div>
+      <div class="tab-body" data-body="track" hidden></div>
+    </aside>
+  </main>
+  <div id="toast" role="status" aria-live="polite"></div>
+  <div id="modal" hidden><div class="modal-card" id="modalCard"></div></div>
+</div>
+<input type="file" id="inZip" accept=".zip,application/zip" hidden>
+<input type="file" id="inFiles" multiple hidden>
+<input type="file" id="inDir" webkitdirectory multiple hidden>
+<script>window.__coreFail = false;</script>
+<script src="https://cubism.live2d.com/sdk-web/cubismcore/live2dcubismcore.min.js" onerror="window.__coreFail=true"></script>
+<script type="module">
+  if (!window.Live2DCubismCore) {
+    document.getElementById('coreError').hidden = false;
+    document.querySelectorAll('[data-open]').forEach(b => b.disabled = true);
+  } else {
+    import('./app.js').catch(e => { const p = document.getElementById('coreError'); p.textContent = 'App failed to start: ' + e.message; p.hidden = false; });
+  }
+  if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
+</script>
+</body>
+</html>

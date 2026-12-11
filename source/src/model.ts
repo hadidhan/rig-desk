@@ -1,0 +1,348 @@
+// Live2D model wrapper built on the official Cubism Web Framework.
+// Loads everything from an in-memory file map (from a ZIP or picked files),
+// so it works offline and from the tablet's file picker.
+import { CubismDefaultParameterId } from '@framework/cubismdefaultparameterid';
+import { CubismModelSettingJson } from '@framework/cubismmodelsettingjson';
+import { BreathParameterData, CubismBreath } from '@framework/effect/cubismbreath';
+import { CubismLook, LookParameterData } from '@framework/effect/cubismlook';
+import { CubismEyeBlink } from '@framework/effect/cubismeyeblink';
+import { CubismFramework } from '@framework/live2dcubismframework';
+import { CubismMatrix44 } from '@framework/math/cubismmatrix44';
+import { CubismUserModel } from '@framework/model/cubismusermodel';
+import { ACubismMotion } from '@framework/motion/acubismmotion';
+import { CubismMotion } from '@framework/motion/cubismmotion';
+import { CubismPhysics } from '@framework/physics/cubismphysics';
+
+export const SHADER_PATH = './Shaders/WebGL/';
+
+export class FileStore {
+  /** original path -> bytes */
+  files = new Map<string, Uint8Array>();
+  private lower = new Map<string, string>();
+  constructor(entries: { path: string; data: Uint8Array }[]) {
+    for (const e of entries) this.put(e.path, e.data);
+  }
+  put(path: string, data: Uint8Array) {
+    const p = normPath(path);
+    this.files.set(p, data);
+    this.lower.set(p.toLowerCase(), p);
+  }
+  real(path: string): string | null {
+    const p = normPath(path);
+    if (this.files.has(p)) return p;
+    return this.lower.get(p.toLowerCase()) ?? null;
+  }
+  get(path: string): Uint8Array | null {
+    const r = this.real(path);
+    return r ? this.files.get(r)! : null;
+  }
+  modelJsons(): string[] {
+    return [...this.files.keys()].filter((p) => /\.model3\.json$/i.test(p)).sort();
+  }
+}
+
+export function normPath(p: string): string {
+  const out: string[] = [];
+  for (const s of p.replace(/\\/g, '/').split('/')) {
+    if (!s || s === '.') continue;
+    if (s === '..') out.pop(); else out.push(s);
+  }
+  return out.join('/');
+}
+
+export function dirOf(p: string): string {
+  const i = p.lastIndexOf('/');
+  return i < 0 ? '' : p.slice(0, i + 1);
+}
+
+const td = new TextDecoder();
+export const readJson = (u8: Uint8Array) => JSON.parse(td.decode(u8).replace(/^﻿/, ''));
+const ab = (u8: Uint8Array): ArrayBuffer => u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength) as ArrayBuffer;
+
+export interface MotionInfo { key: string; group: string; index: number; file: string; duration: number; loop: boolean; }
+export interface ParamInfo { index: number; id: string; name: string; group: string; min: number; max: number; def: number; }
+export interface PartInfo { index: number; id: string; name: string; }
+
+export class DeskModel extends CubismUserModel {
+  store: FileStore;
+  modelPath: string;
+  base: string;
+  settingJson: any;
+  setting: CubismModelSettingJson;
+  cdi: any = null;
+  motionList: MotionInfo[] = [];
+  motionMap = new Map<string, CubismMotion>();
+  expressionJson = new Map<string, any>();
+  expressionFile = new Map<string, string>();
+  expressionMotion = new Map<string, ACubismMotion>();
+  physicsJson: any = null;
+  physicsOriginal: string | null = null;
+  physicsPath: string | null = null;
+  params: ParamInfo[] = [];
+  parts: PartInfo[] = [];
+  look: CubismLook;
+  textures: WebGLTexture[] = [];
+  gl: WebGL2RenderingContext;
+
+  useBlink = true; useBreath = true; usePhysics = true; useLook = true; autoIdle = true;
+  overrides = new Map<number, number>();
+  partOverrides = new Map<number, number>();
+  tracking: Map<number, number> | null = null;
+  driver: ((m: DeskModel, dt: number) => void) | null = null; // test sway etc.
+  currentExpression: string | null = null;
+  playing: MotionInfo | null = null;
+  loopMotion = false;
+  time = 0;
+  private motionUpdated = false;
+  private idleGroup: string | null = null;
+
+  static async load(store: FileStore, modelPath: string, gl: WebGL2RenderingContext, w: number, h: number): Promise<DeskModel> {
+    const m = new DeskModel();
+    await m.setup(store, modelPath, gl, w, h);
+    return m;
+  }
+
+  private need(rel: string): Uint8Array {
+    const d = this.store.get(this.base + rel);
+    if (!d) throw new Error(`Missing file: ${rel}`);
+    return d;
+  }
+  file(rel: string): Uint8Array | null { return this.store.get(this.base + rel); }
+
+  private async setup(store: FileStore, modelPath: string, gl: WebGL2RenderingContext, w: number, h: number) {
+    this.store = store; this.modelPath = modelPath; this.base = dirOf(modelPath); this.gl = gl;
+    const sBytes = store.get(modelPath)!;
+    this.settingJson = readJson(sBytes);
+    this.setting = new CubismModelSettingJson(ab(sBytes), sBytes.byteLength);
+    const refs = this.settingJson.FileReferences || {};
+
+    const moc = this.need(refs.Moc);
+    this.loadModel(ab(moc), false);
+    if (!this._model) throw new Error('This .moc3 could not be read. It may be from a newer Cubism version than the loaded Core.');
+    const ids = CubismFramework.getIdManager();
+
+    // Display info (names for params/parts)
+    if (refs.DisplayInfo) { const d = this.file(refs.DisplayInfo); if (d) try { this.cdi = readJson(d); } catch { /* ignore */ } }
+    this.buildInfo();
+
+    // Expressions
+    for (const e of refs.Expressions || []) {
+      const d = this.file(e.File);
+      if (!d) continue;
+      try { this.expressionJson.set(e.Name, readJson(d)); } catch { continue; }
+      this.expressionFile.set(e.Name, e.File);
+      this.rebuildExpression(e.Name);
+    }
+
+    // Physics
+    if (refs.Physics) {
+      const d = this.file(refs.Physics);
+      if (d) {
+        this.physicsPath = refs.Physics;
+        this.physicsOriginal = td.decode(d);
+        this.physicsJson = JSON.parse(this.physicsOriginal.replace(/^﻿/, ''));
+        this.loadPhysics(ab(d), d.byteLength);
+      }
+    }
+    if (refs.Pose) { const d = this.file(refs.Pose); if (d) this.loadPose(ab(d), d.byteLength); }
+
+    if (this.setting.getEyeBlinkParameterCount() > 0) this._eyeBlink = CubismEyeBlink.create(this.setting);
+    const id = (s: string) => ids.getId(s);
+    this._breath = CubismBreath.create();
+    this._breath.setParameters([
+      new BreathParameterData(id(CubismDefaultParameterId.ParamAngleX), 0, 15, 6.5345, 0.5),
+      new BreathParameterData(id(CubismDefaultParameterId.ParamAngleY), 0, 8, 3.5345, 0.5),
+      new BreathParameterData(id(CubismDefaultParameterId.ParamAngleZ), 0, 10, 5.5345, 0.5),
+      new BreathParameterData(id(CubismDefaultParameterId.ParamBodyAngleX), 0, 4, 15.5345, 0.5),
+      new BreathParameterData(id(CubismDefaultParameterId.ParamBreath), 0.5, 0.5, 3.2345, 1),
+    ]);
+    this.look = CubismLook.create();
+    this.look.setParameters([
+      new LookParameterData(id(CubismDefaultParameterId.ParamAngleX), 30, 0, 0),
+      new LookParameterData(id(CubismDefaultParameterId.ParamAngleY), 0, 30, 0),
+      new LookParameterData(id(CubismDefaultParameterId.ParamAngleZ), 0, 0, -30),
+      new LookParameterData(id(CubismDefaultParameterId.ParamBodyAngleX), 10, 0, 0),
+      new LookParameterData(id(CubismDefaultParameterId.ParamEyeBallX), 1, 0, 0),
+      new LookParameterData(id(CubismDefaultParameterId.ParamEyeBallY), 0, 1, 0),
+    ]);
+
+    const eyeIds = []; for (let i = 0; i < this.setting.getEyeBlinkParameterCount(); i++) eyeIds.push(this.setting.getEyeBlinkParameterId(i));
+    const lipIds = []; for (let i = 0; i < this.setting.getLipSyncParameterCount(); i++) lipIds.push(this.setting.getLipSyncParameterId(i));
+
+    const layout = new Map<string, number>();
+    this.setting.getLayoutMap(layout);
+    this._modelMatrix.setupFromLayout(layout);
+
+    // Motions
+    const motions = refs.Motions || {};
+    for (const group of Object.keys(motions)) {
+      (motions[group] as any[]).forEach((mo, index) => {
+        const d = this.file(mo.File);
+        if (!d) return;
+        let meta: any = {};
+        try { meta = readJson(d).Meta || {}; } catch { return; }
+        const key = `${group}_${index}`;
+        const motion = this.loadMotion(ab(d), d.byteLength, key, null, null, this.setting, group, index);
+        if (!motion) return;
+        motion.setEffectIds(eyeIds, lipIds);
+        this.motionMap.set(key, motion);
+        this.motionList.push({ key, group, index, file: mo.File, duration: meta.Duration ?? 0, loop: !!meta.Loop });
+      });
+      if (group.toLowerCase() === 'idle') this.idleGroup = group;
+    }
+    this._model.saveParameters();
+
+    // Renderer + textures
+    this.createRenderer(w, h);
+    const texFiles: string[] = refs.Textures || [];
+    for (let i = 0; i < texFiles.length; i++) {
+      const tex = await this.makeTexture(this.need(texFiles[i]));
+      this.textures.push(tex);
+      this.getRenderer().bindTexture(i, tex);
+    }
+    this.getRenderer().setIsPremultipliedAlpha(true);
+    this.getRenderer().startUp(gl);
+    this.getRenderer().loadShaders(SHADER_PATH);
+  }
+
+  private async makeTexture(bytes: Uint8Array): Promise<WebGLTexture> {
+    const gl = this.gl;
+    const url = URL.createObjectURL(new Blob([bytes as BlobPart], { type: 'image/png' }));
+    const img = new Image();
+    try {
+      await new Promise<void>((res, rej) => { img.onload = () => res(); img.onerror = () => rej(new Error('Texture image could not be decoded')); img.src = url; });
+    } finally { URL.revokeObjectURL(url); }
+    const tex = gl.createTexture()!;
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 1);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    return tex;
+  }
+
+  private buildInfo() {
+    const m = this._model;
+    const pName = new Map<string, { name: string; group: string }>();
+    const gName = new Map<string, string>();
+    for (const g of this.cdi?.ParameterGroups || []) gName.set(g.Id, g.Name || g.Id);
+    for (const p of this.cdi?.Parameters || []) pName.set(p.Id, { name: p.Name || p.Id, group: gName.get(p.GroupId) || '' });
+    const partName = new Map<string, string>();
+    for (const p of this.cdi?.Parts || []) partName.set(p.Id, p.Name || p.Id);
+    this.params = [];
+    for (let i = 0; i < m.getParameterCount(); i++) {
+      const id = m.getParameterId(i).getString();
+      const info = pName.get(id);
+      this.params.push({ index: i, id, name: info?.name || id, group: info?.group || '', min: m.getParameterMinimumValue(i), max: m.getParameterMaximumValue(i), def: m.getParameterDefaultValue(i) });
+    }
+    this.parts = [];
+    for (let i = 0; i < m.getPartCount(); i++) {
+      const id = m.getPartId(i).getString();
+      this.parts.push({ index: i, id, name: partName.get(id) || id });
+    }
+  }
+
+  get core() { return this._model; }
+  get modelMatrix() { return this._modelMatrix; }
+  paramIndex(id: string): number { return this.params.find((p) => p.id === id)?.index ?? -1; }
+  hasPhysics() { return !!this._physics; }
+
+  /** Re-create the physics engine from the edited JSON. */
+  applyPhysicsJson() {
+    if (!this.physicsJson) return;
+    const bytes = new TextEncoder().encode(JSON.stringify(this.physicsJson));
+    const old = this._physics;
+    this._physics = CubismPhysics.create(ab(bytes), bytes.byteLength);
+    if (old) CubismPhysics.delete(old);
+  }
+
+  rebuildExpression(name: string) {
+    const json = this.expressionJson.get(name);
+    if (!json) return;
+    const bytes = new TextEncoder().encode(JSON.stringify(json));
+    const old = this.expressionMotion.get(name);
+    const mo = this.loadExpression(ab(bytes), bytes.byteLength, name);
+    this.expressionMotion.set(name, mo);
+    if (old) ACubismMotion.delete(old);
+    if (this.currentExpression === name) this.setExpression(name);
+  }
+
+  setExpression(name: string | null) {
+    this.currentExpression = name;
+    if (!name) { this._expressionManager.stopAllMotions(); return; }
+    const mo = this.expressionMotion.get(name);
+    if (mo) this._expressionManager.startMotion(mo, false);
+  }
+
+  playMotion(info: MotionInfo | null) {
+    this._motionManager.stopAllMotions();
+    this.playing = info;
+    if (!info) { this.resetPose(); return; }
+    const mo = this.motionMap.get(info.key);
+    if (!mo) return;
+    mo.setLoop(this.loopMotion);
+    this._motionManager.setReservePriority(3);
+    this._motionManager.startMotionPriority(mo, false, 3);
+  }
+
+  resetPose() {
+    const m = this._model;
+    for (const p of this.params) m.setParameterValueByIndex(p.index, p.def);
+    m.saveParameters();
+  }
+
+  setLookTarget(x: number, y: number) { this._dragManager.set(x, y); }
+
+  update(dt: number) {
+    const m = this._model;
+    this.time += dt;
+    m.loadParameters();
+    this.motionUpdated = false;
+    if (this._motionManager.isFinished()) {
+      if (this.playing && this.playing.group !== this.idleGroup) this.playing = null;
+      if (this.autoIdle && this.idleGroup) {
+        const list = this.motionList.filter((x) => x.group === this.idleGroup);
+        if (list.length) {
+          const info = list[Math.floor(Math.random() * list.length)];
+          const mo = this.motionMap.get(info.key)!;
+          mo.setLoop(false);
+          this._motionManager.startMotionPriority(mo, false, 1);
+        }
+      }
+    } else {
+      this.motionUpdated = this._motionManager.updateMotion(m, dt);
+    }
+    m.saveParameters();
+
+    if (this.useBlink && this._eyeBlink && !this.motionUpdated && !this.tracking) this._eyeBlink.updateParameters(m, dt);
+    this._expressionManager?.updateMotion(m, dt);
+    this._dragManager.update(dt);
+    if (this.useLook && !this.tracking) this.look.updateParameters(m, this._dragManager.getX(), this._dragManager.getY());
+    if (this.useBreath && this._breath) this._breath.updateParameters(m, dt);
+    if (this.tracking) for (const [i, v] of this.tracking) m.setParameterValueByIndex(i, v);
+    if (this.driver) this.driver(this, dt);
+    for (const [i, v] of this.overrides) m.setParameterValueByIndex(i, v);
+    if (this.usePhysics && this._physics) this._physics.evaluate(m, dt);
+    if (this._pose) this._pose.updateParameters(m, dt);
+    for (const [i, v] of this.partOverrides) m.setPartOpacityByIndex(i, v);
+    m.update();
+  }
+
+  draw(projection: CubismMatrix44, fbo: WebGLFramebuffer | null, viewport: number[]) {
+    const mat = projection.clone();
+    mat.multiplyByMatrix(this._modelMatrix);
+    const r = this.getRenderer();
+    r.setMvpMatrix(mat);
+    r.setRenderState(fbo as WebGLFramebuffer, viewport);
+    r.drawModel(SHADER_PATH);
+  }
+
+  dispose() {
+    for (const t of this.textures) this.gl.deleteTexture(t);
+    this.textures = [];
+    if (this.look) { CubismLook.delete(this.look); this.look = null; }
+    this.release();
+  }
+}

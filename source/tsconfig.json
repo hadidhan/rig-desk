@@ -1,0 +1,8 @@
+{
+  "compilerOptions": {
+    "target": "es2020", "module": "esnext", "moduleResolution": "bundler",
+    "paths": { "@framework/*": ["./framework/*"] },
+    "strict": false, "noImplicitAny": false, "skipLibCheck": true, "lib": ["es2022","dom","dom.iterable"]
+  },
+  "include": ["src/**/*.ts"]
+}

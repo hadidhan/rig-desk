@@ -25,6 +25,7 @@ import { CubismMotionManager } from '../motion/cubismmotionmanager';
 import { CubismMotionQueueManager } from '../motion/cubismmotionqueuemanager';
 import { CubismPhysics } from '../physics/cubismphysics';
 import { CubismRenderer_WebGL } from '../rendering/cubismrenderer_webgl';
+import { csmString } from '../type/csmstring';
 import { CubismLogError, CubismLogInfo } from '../utils/cubismdebug';
 import { CubismMoc } from './cubismmoc';
 import { CubismModel } from './cubismmodel';
@@ -84,12 +85,23 @@ export class CubismUserModel {
 
   /**
    * マウスドラッグ情報の設定
-   *
    * @param ドラッグしているカーソルのX位置
    * @param ドラッグしているカーソルのY位置
    */
   public setDragging(x: number, y: number): void {
     this._dragManager.set(x, y);
+  }
+
+  /**
+   * 加速度の情報を設定する
+   * @param x X軸方向の加速度
+   * @param y Y軸方向の加速度
+   * @param z Z軸方向の加速度
+   */
+  public setAcceleration(x: number, y: number, z: number): void {
+    this._accelerationX = x;
+    this._accelerationY = y;
+    this._accelerationZ = z;
   }
 
   /**
@@ -101,20 +113,7 @@ export class CubismUserModel {
   }
 
   /**
-   * モデルを描画したバッファを設定する
-   *
-   * @param width モデルを描画したバッファの幅
-   * @param height モデルを描画したバッファの高さ
-   */
-  public setRenderTargetSize(width: number, height: number): void {
-    if (this._renderer) {
-      this._renderer.setRenderTargetSize(width, height);
-    }
-  }
-
-  /**
    * 不透明度の設定
-   *
    * @param a 不透明度
    */
   public setOpacity(a: number): void {
@@ -123,7 +122,6 @@ export class CubismUserModel {
 
   /**
    * 不透明度の取得
-   *
    * @return 不透明度
    */
   public getOpacity(): number {
@@ -338,15 +336,6 @@ export class CubismUserModel {
   }
 
   /**
-   * 読み込めないMocファイルの.moc3 Versionを取得
-   * @param mocBytes 読み込めないMocファイルのバイト配列
-   * @returns .moc3 Version番号
-   */
-  public getMocVersionFromBuffer(mocBytes: ArrayBuffer): number {
-    return CubismMoc.getMocVersionFromBuffer(mocBytes);
-  }
-
-  /**
    * レンダラの取得
    * @return レンダラ
    */
@@ -356,20 +345,14 @@ export class CubismUserModel {
 
   /**
    * レンダラを作成して初期化を実行する
-   * @param width レンダリングする幅
-   * @param height レンダリングする高さ
    * @param maskBufferCount バッファの生成数
    */
-  public createRenderer(
-    width: number,
-    height: number,
-    maskBufferCount = 1
-  ): void {
+  public createRenderer(maskBufferCount = 1): void {
     if (this._renderer) {
       this.deleteRenderer();
     }
 
-    this._renderer = new CubismRenderer_WebGL(width, height);
+    this._renderer = new CubismRenderer_WebGL();
     this._renderer.initialize(this._model, maskBufferCount);
   }
 
@@ -392,8 +375,8 @@ export class CubismUserModel {
    *
    * @param eventValue 発火したイベントの文字列データ
    */
-  public motionEventFired(eventValue: string): void {
-    CubismLogInfo('{0}', eventValue);
+  public motionEventFired(eventValue: csmString): void {
+    CubismLogInfo('{0}', eventValue.s);
   }
 
   /**
@@ -408,7 +391,7 @@ export class CubismUserModel {
    */
   public static cubismDefaultMotionEventCallback(
     caller: CubismMotionQueueManager,
-    eventValue: string,
+    eventValue: csmString,
     customData: CubismUserModel
   ): void {
     const model: CubismUserModel = customData;
@@ -437,6 +420,13 @@ export class CubismUserModel {
     this._initialized = false;
     this._updating = false;
     this._opacity = 1.0;
+    this._lipsync = true;
+    this._lastLipSyncValue = 0.0;
+    this._dragX = 0.0;
+    this._dragY = 0.0;
+    this._accelerationX = 0.0;
+    this._accelerationY = 0.0;
+    this._accelerationZ = 0.0;
     this._mocConsistency = false;
     this._debugMode = false;
     this._renderer = null;
@@ -505,6 +495,13 @@ export class CubismUserModel {
   protected _initialized: boolean; // 初期化されたかどうか
   protected _updating: boolean; // 更新されたかどうか
   protected _opacity: number; // 不透明度
+  protected _lipsync: boolean; // リップシンクするかどうか
+  protected _lastLipSyncValue: number; // 最後のリップシンクの制御地
+  protected _dragX: number; // マウスドラッグのX位置
+  protected _dragY: number; // マウスドラッグのY位置
+  protected _accelerationX: number; // X軸方向の加速度
+  protected _accelerationY: number; // Y軸方向の加速度
+  protected _accelerationZ: number; // Z軸方向の加速度
   protected _mocConsistency: boolean; // MOC3整合性検証するかどうか
   protected _motionConsistency: boolean; // motion3.json整合性検証するかどうか
   protected _debugMode: boolean; // デバッグモードかどうか

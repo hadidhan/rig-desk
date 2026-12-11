@@ -1,11 +1,6 @@
 // Offline cache: app files, shaders, Cubism Core and the face-tracking runtime.
-const VERSION = 'rigdesk-v1';
-const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest', 'icon.svg', 'icon-192.png', 'icon-512.png',
-  'Shaders/WebGL/fragshadersrcalphablend.frag', 'Shaders/WebGL/fragshadersrccolorblend.frag', 'Shaders/WebGL/fragshadersrccopy.frag',
-  'Shaders/WebGL/fragshadersrcmaskinvertedpremultipliedalpha.frag', 'Shaders/WebGL/fragshadersrcmaskpremultipliedalpha.frag',
-  'Shaders/WebGL/fragshadersrcpremultipliedalpha.frag', 'Shaders/WebGL/fragshadersrcpremultipliedalphablend.frag',
-  'Shaders/WebGL/fragshadersrcsetupmask.frag', 'Shaders/WebGL/vertshadersrc.vert', 'Shaders/WebGL/vertshadersrcblend.vert',
-  'Shaders/WebGL/vertshadersrccopy.vert', 'Shaders/WebGL/vertshadersrcmasked.vert', 'Shaders/WebGL/vertshadersrcsetupmask.vert'];
+const VERSION = 'rigdesk-v2';
+const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest', 'icon.svg', 'icon-192.png', 'icon-512.png'];
 const CORE = 'https://cubism.live2d.com/sdk-web/cubismcore/live2dcubismcore.min.js';
 
 self.addEventListener('install', (e) => {

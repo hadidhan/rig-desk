@@ -4,7 +4,6 @@
 import { CubismDefaultParameterId } from '@framework/cubismdefaultparameterid';
 import { CubismModelSettingJson } from '@framework/cubismmodelsettingjson';
 import { BreathParameterData, CubismBreath } from '@framework/effect/cubismbreath';
-import { CubismLook, LookParameterData } from '@framework/effect/cubismlook';
 import { CubismEyeBlink } from '@framework/effect/cubismeyeblink';
 import { CubismFramework } from '@framework/live2dcubismframework';
 import { CubismMatrix44 } from '@framework/math/cubismmatrix44';
@@ -12,8 +11,8 @@ import { CubismUserModel } from '@framework/model/cubismusermodel';
 import { ACubismMotion } from '@framework/motion/acubismmotion';
 import { CubismMotion } from '@framework/motion/cubismmotion';
 import { CubismPhysics } from '@framework/physics/cubismphysics';
-
-export const SHADER_PATH = './Shaders/WebGL/';
+import { csmVector } from '@framework/type/csmvector';
+import { csmMap } from '@framework/type/csmmap';
 
 export class FileStore {
   /** original path -> bytes */
@@ -80,7 +79,7 @@ export class DeskModel extends CubismUserModel {
   physicsPath: string | null = null;
   params: ParamInfo[] = [];
   parts: PartInfo[] = [];
-  look: CubismLook;
+  private lookIds: { id: any; x: number; y: number; xy: number }[] = [];
   textures: WebGLTexture[] = [];
   gl: WebGL2RenderingContext;
 
@@ -149,27 +148,26 @@ export class DeskModel extends CubismUserModel {
     if (this.setting.getEyeBlinkParameterCount() > 0) this._eyeBlink = CubismEyeBlink.create(this.setting);
     const id = (s: string) => ids.getId(s);
     this._breath = CubismBreath.create();
-    this._breath.setParameters([
-      new BreathParameterData(id(CubismDefaultParameterId.ParamAngleX), 0, 15, 6.5345, 0.5),
-      new BreathParameterData(id(CubismDefaultParameterId.ParamAngleY), 0, 8, 3.5345, 0.5),
-      new BreathParameterData(id(CubismDefaultParameterId.ParamAngleZ), 0, 10, 5.5345, 0.5),
-      new BreathParameterData(id(CubismDefaultParameterId.ParamBodyAngleX), 0, 4, 15.5345, 0.5),
-      new BreathParameterData(id(CubismDefaultParameterId.ParamBreath), 0.5, 0.5, 3.2345, 1),
-    ]);
-    this.look = CubismLook.create();
-    this.look.setParameters([
-      new LookParameterData(id(CubismDefaultParameterId.ParamAngleX), 30, 0, 0),
-      new LookParameterData(id(CubismDefaultParameterId.ParamAngleY), 0, 30, 0),
-      new LookParameterData(id(CubismDefaultParameterId.ParamAngleZ), 0, 0, -30),
-      new LookParameterData(id(CubismDefaultParameterId.ParamBodyAngleX), 10, 0, 0),
-      new LookParameterData(id(CubismDefaultParameterId.ParamEyeBallX), 1, 0, 0),
-      new LookParameterData(id(CubismDefaultParameterId.ParamEyeBallY), 0, 1, 0),
-    ]);
+    const breath = new csmVector<BreathParameterData>();
+    breath.pushBack(new BreathParameterData(id(CubismDefaultParameterId.ParamAngleX), 0, 15, 6.5345, 0.5));
+    breath.pushBack(new BreathParameterData(id(CubismDefaultParameterId.ParamAngleY), 0, 8, 3.5345, 0.5));
+    breath.pushBack(new BreathParameterData(id(CubismDefaultParameterId.ParamAngleZ), 0, 10, 5.5345, 0.5));
+    breath.pushBack(new BreathParameterData(id(CubismDefaultParameterId.ParamBodyAngleX), 0, 4, 15.5345, 0.5));
+    breath.pushBack(new BreathParameterData(id(CubismDefaultParameterId.ParamBreath), 0.5, 0.5, 3.2345, 1));
+    this._breath.setParameters(breath);
+    this.lookIds = [
+      { id: id(CubismDefaultParameterId.ParamAngleX), x: 30, y: 0, xy: 0 },
+      { id: id(CubismDefaultParameterId.ParamAngleY), x: 0, y: 30, xy: 0 },
+      { id: id(CubismDefaultParameterId.ParamAngleZ), x: 0, y: 0, xy: -30 },
+      { id: id(CubismDefaultParameterId.ParamBodyAngleX), x: 10, y: 0, xy: 0 },
+      { id: id(CubismDefaultParameterId.ParamEyeBallX), x: 1, y: 0, xy: 0 },
+      { id: id(CubismDefaultParameterId.ParamEyeBallY), x: 0, y: 1, xy: 0 },
+    ];
 
-    const eyeIds = []; for (let i = 0; i < this.setting.getEyeBlinkParameterCount(); i++) eyeIds.push(this.setting.getEyeBlinkParameterId(i));
-    const lipIds = []; for (let i = 0; i < this.setting.getLipSyncParameterCount(); i++) lipIds.push(this.setting.getLipSyncParameterId(i));
+    const eyeIds = new csmVector<any>(); for (let i = 0; i < this.setting.getEyeBlinkParameterCount(); i++) eyeIds.pushBack(this.setting.getEyeBlinkParameterId(i));
+    const lipIds = new csmVector<any>(); for (let i = 0; i < this.setting.getLipSyncParameterCount(); i++) lipIds.pushBack(this.setting.getLipSyncParameterId(i));
 
-    const layout = new Map<string, number>();
+    const layout = new csmMap<string, number>();
     this.setting.getLayoutMap(layout);
     this._modelMatrix.setupFromLayout(layout);
 
@@ -193,7 +191,7 @@ export class DeskModel extends CubismUserModel {
     this._model.saveParameters();
 
     // Renderer + textures
-    this.createRenderer(w, h);
+    this.createRenderer();
     const texFiles: string[] = refs.Textures || [];
     for (let i = 0; i < texFiles.length; i++) {
       const tex = await this.makeTexture(this.need(texFiles[i]));
@@ -202,7 +200,6 @@ export class DeskModel extends CubismUserModel {
     }
     this.getRenderer().setIsPremultipliedAlpha(true);
     this.getRenderer().startUp(gl);
-    this.getRenderer().loadShaders(SHADER_PATH);
   }
 
   private async makeTexture(bytes: Uint8Array): Promise<WebGLTexture> {
@@ -233,13 +230,13 @@ export class DeskModel extends CubismUserModel {
     for (const p of this.cdi?.Parts || []) partName.set(p.Id, p.Name || p.Id);
     this.params = [];
     for (let i = 0; i < m.getParameterCount(); i++) {
-      const id = m.getParameterId(i).getString();
+      const id = m.getParameterId(i).getString().s;
       const info = pName.get(id);
       this.params.push({ index: i, id, name: info?.name || id, group: info?.group || '', min: m.getParameterMinimumValue(i), max: m.getParameterMaximumValue(i), def: m.getParameterDefaultValue(i) });
     }
     this.parts = [];
     for (let i = 0; i < m.getPartCount(); i++) {
-      const id = m.getPartId(i).getString();
+      const id = m.getPartId(i).getString().s;
       this.parts.push({ index: i, id, name: partName.get(id) || id });
     }
   }
@@ -282,7 +279,7 @@ export class DeskModel extends CubismUserModel {
     if (!info) { this.resetPose(); return; }
     const mo = this.motionMap.get(info.key);
     if (!mo) return;
-    mo.setLoop(this.loopMotion);
+    mo.setLoop(this.loopMotion); mo.setIsLoop?.(this.loopMotion);
     this._motionManager.setReservePriority(3);
     this._motionManager.startMotionPriority(mo, false, 3);
   }
@@ -307,7 +304,7 @@ export class DeskModel extends CubismUserModel {
         if (list.length) {
           const info = list[Math.floor(Math.random() * list.length)];
           const mo = this.motionMap.get(info.key)!;
-          mo.setLoop(false);
+          mo.setLoop(false); mo.setIsLoop?.(false);
           this._motionManager.startMotionPriority(mo, false, 1);
         }
       }
@@ -319,7 +316,10 @@ export class DeskModel extends CubismUserModel {
     if (this.useBlink && this._eyeBlink && !this.motionUpdated && !this.tracking) this._eyeBlink.updateParameters(m, dt);
     this._expressionManager?.updateMotion(m, dt);
     this._dragManager.update(dt);
-    if (this.useLook && !this.tracking) this.look.updateParameters(m, this._dragManager.getX(), this._dragManager.getY());
+    if (this.useLook && !this.tracking) {
+      const dx = this._dragManager.getX(), dy = this._dragManager.getY();
+      for (const l of this.lookIds) m.addParameterValueById(l.id, l.x * dx + l.y * dy + l.xy * dx * dy);
+    }
     if (this.useBreath && this._breath) this._breath.updateParameters(m, dt);
     if (this.tracking) for (const [i, v] of this.tracking) m.setParameterValueByIndex(i, v);
     if (this.driver) this.driver(this, dt);
@@ -336,13 +336,12 @@ export class DeskModel extends CubismUserModel {
     const r = this.getRenderer();
     r.setMvpMatrix(mat);
     r.setRenderState(fbo as WebGLFramebuffer, viewport);
-    r.drawModel(SHADER_PATH);
+    r.drawModel();
   }
 
   dispose() {
     for (const t of this.textures) this.gl.deleteTexture(t);
     this.textures = [];
-    if (this.look) { CubismLook.delete(this.look); this.look = null; }
     this.release();
   }
 }

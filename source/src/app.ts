@@ -1,6 +1,5 @@
 import { CubismFramework, LogLevel, Option } from '@framework/live2dcubismframework';
 import { CubismMatrix44 } from '@framework/math/cubismmatrix44';
-import { CubismWebGLOffscreenManager } from '@framework/rendering/cubismoffscreenmanager';
 import { DeskModel, FileStore, normPath, readJson } from './model';
 import { readZip, writeZip, ZipEntry } from './zip';
 import { GifEncoder } from './gif';
@@ -86,7 +85,6 @@ function resize() {
   if (cap < 1) { w = Math.round(w * cap); hh = Math.round(hh * cap); }
   if (canvas.width !== w || canvas.height !== hh) {
     canvas.width = w; canvas.height = hh;
-    model?.setRenderTargetSize(w, hh);
   }
   updateFrameOverlay();
 }
@@ -111,11 +109,7 @@ function drawFrame() {
   gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
   gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
   if (!model) return;
-  const om = CubismWebGLOffscreenManager.getInstance();
-  om.beginFrameProcess(gl);
   model.draw(projection(), fbo, [0, 0, canvas.width, canvas.height]);
-  om.endFrameProcess(gl);
-  om.releaseStaleRenderTextures(gl);
 }
 
 function fit() {

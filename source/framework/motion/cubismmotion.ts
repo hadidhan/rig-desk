@@ -8,8 +8,9 @@
 import { CubismIdHandle } from '../id/cubismid';
 import { csmDelete, CubismFramework } from '../live2dcubismframework';
 import { CubismMath } from '../math/cubismmath';
-import { updateSize } from '../utils/cubismarrayutils';
 import { CubismModel } from '../model/cubismmodel';
+import { csmString } from '../type/csmstring';
+import { csmVector } from '../type/csmvector';
 import {
   CSM_ASSERT,
   CubismLogDebug,
@@ -209,7 +210,7 @@ function evaluateCurve(
   endTime: number
 ): number {
   // Find segment to evaluate.
-  const curve: CubismMotionCurve = motionData.curves[index];
+  const curve: CubismMotionCurve = motionData.curves.at(index);
 
   let target = -1;
   const totalSegmentCount: number = curve.baseSegmentIndex + curve.segmentCount;
@@ -217,14 +218,14 @@ function evaluateCurve(
   for (let i: number = curve.baseSegmentIndex; i < totalSegmentCount; ++i) {
     // Get first point of next segment.
     pointPosition =
-      motionData.segments[i].basePointIndex +
-      ((motionData.segments[i].segmentType as CubismMotionSegmentType) ==
+      motionData.segments.at(i).basePointIndex +
+      ((motionData.segments.at(i).segmentType as CubismMotionSegmentType) ==
       CubismMotionSegmentType.CubismMotionSegmentType_Bezier
         ? 3
         : 1);
 
     // Break if time lies within current segment.
-    if (motionData.points[pointPosition].time > time) {
+    if (motionData.points.at(pointPosition).time > time) {
       target = i;
       break;
     }
@@ -235,21 +236,18 @@ function evaluateCurve(
       return correctEndPoint(
         motionData,
         totalSegmentCount - 1,
-        motionData.segments[curve.baseSegmentIndex].basePointIndex,
+        motionData.segments.at(curve.baseSegmentIndex).basePointIndex,
         pointPosition,
         time,
         endTime
       );
     }
-    return motionData.points[pointPosition].value;
+    return motionData.points.at(pointPosition).value;
   }
 
-  const segment: CubismMotionSegment = motionData.segments[target];
+  const segment: CubismMotionSegment = motionData.segments.at(target);
 
-  return segment.evaluate(
-    motionData.points.slice(segment.basePointIndex),
-    time
-  );
+  return segment.evaluate(motionData.points.get(segment.basePointIndex), time);
 }
 
 /**
@@ -260,7 +258,7 @@ function evaluateCurve(
  * @param endIndex
  * @param time
  * @param endTime
- * @return
+ * @returns
  */
 function correctEndPoint(
   motionData: CubismMotionData,
@@ -275,18 +273,18 @@ function correctEndPoint(
     new CubismMotionPoint()
   ];
   {
-    const src = motionData.points[endIndex];
+    const src = motionData.points.at(endIndex);
     motionPoint[0].time = src.time;
     motionPoint[0].value = src.value;
   }
   {
-    const src = motionData.points[beginIndex];
+    const src = motionData.points.at(beginIndex);
     motionPoint[1].time = endTime;
     motionPoint[1].value = src.value;
   }
 
   switch (
-    motionData.segments[segmentIndex].segmentType as CubismMotionSegmentType
+    motionData.segments.at(segmentIndex).segmentType as CubismMotionSegmentType
   ) {
     case CubismMotionSegmentType.CubismMotionSegmentType_Linear:
     case CubismMotionSegmentType.CubismMotionSegmentType_Bezier:
@@ -401,16 +399,16 @@ export class CubismMotion extends ACubismMotion {
     let eyeBlinkFlags = 0;
 
     //瞬き、リップシンクのターゲット数が上限を超えている場合
-    if (this._eyeBlinkParameterIds.length > maxTargetSize) {
+    if (this._eyeBlinkParameterIds.getSize() > maxTargetSize) {
       CubismLogDebug(
         'too many eye blink targets : {0}',
-        this._eyeBlinkParameterIds.length
+        this._eyeBlinkParameterIds.getSize()
       );
     }
-    if (this._lipSyncParameterIds.length > maxTargetSize) {
+    if (this._lipSyncParameterIds.getSize() > maxTargetSize) {
       CubismLogDebug(
         'too many lip sync targets : {0}',
-        this._lipSyncParameterIds.length
+        this._lipSyncParameterIds.getSize()
       );
     }
 
@@ -447,23 +445,24 @@ export class CubismMotion extends ACubismMotion {
       }
     }
 
-    const curves: Array<CubismMotionCurve> = this._motionData.curves;
+    const curves: csmVector<CubismMotionCurve> = this._motionData.curves;
 
     // Evaluate model curves.
     for (
       c = 0;
       c < this._motionData.curveCount &&
-      curves[c].type == CubismMotionCurveTarget.CubismMotionCurveTarget_Model;
+      curves.at(c).type ==
+        CubismMotionCurveTarget.CubismMotionCurveTarget_Model;
       ++c
     ) {
       // Evaluate curve and call handler.
       value = evaluateCurve(this._motionData, c, time, isCorrection, duration);
 
-      if (curves[c].id == this._modelCurveIdEyeBlink) {
+      if (curves.at(c).id == this._modelCurveIdEyeBlink) {
         eyeBlinkValue = value;
-      } else if (curves[c].id == this._modelCurveIdLipSync) {
+      } else if (curves.at(c).id == this._modelCurveIdLipSync) {
         lipSyncValue = value;
-      } else if (curves[c].id == this._modelCurveIdOpacity) {
+      } else if (curves.at(c).id == this._modelCurveIdOpacity) {
         this._modelOpacity = value;
         model.setModelOapcity(this.getModelOpacityValue());
       }
@@ -474,14 +473,14 @@ export class CubismMotion extends ACubismMotion {
     for (
       ;
       c < this._motionData.curveCount &&
-      curves[c].type ==
+      curves.at(c).type ==
         CubismMotionCurveTarget.CubismMotionCurveTarget_Parameter;
       ++c
     ) {
       parameterMotionCurveCount++;
 
       // Find parameter index.
-      parameterIndex = model.getParameterIndex(curves[c].id);
+      parameterIndex = model.getParameterIndex(curves.at(c).id);
 
       // Skip curve evaluation if no value in sink.
       if (parameterIndex == -1) {
@@ -497,10 +496,10 @@ export class CubismMotion extends ACubismMotion {
       if (eyeBlinkValue != Number.MAX_VALUE) {
         for (
           let i = 0;
-          i < this._eyeBlinkParameterIds.length && i < maxTargetSize;
+          i < this._eyeBlinkParameterIds.getSize() && i < maxTargetSize;
           ++i
         ) {
-          if (this._eyeBlinkParameterIds[i] == curves[c].id) {
+          if (this._eyeBlinkParameterIds.at(i) == curves.at(c).id) {
             value *= eyeBlinkValue;
             eyeBlinkFlags |= 1 << i;
             break;
@@ -511,10 +510,10 @@ export class CubismMotion extends ACubismMotion {
       if (lipSyncValue != Number.MAX_VALUE) {
         for (
           let i = 0;
-          i < this._lipSyncParameterIds.length && i < maxTargetSize;
+          i < this._lipSyncParameterIds.getSize() && i < maxTargetSize;
           ++i
         ) {
-          if (this._lipSyncParameterIds[i] == curves[c].id) {
+          if (this._lipSyncParameterIds.at(i) == curves.at(c).id) {
             value += lipSyncValue;
             lipSyncFlags |= 1 << i;
             break;
@@ -530,7 +529,7 @@ export class CubismMotion extends ACubismMotion {
       let v: number;
 
       // パラメータごとのフェード
-      if (curves[c].fadeInTime < 0.0 && curves[c].fadeOutTime < 0.0) {
+      if (curves.at(c).fadeInTime < 0.0 && curves.at(c).fadeOutTime < 0.0) {
         // モーションのフェードを適用
         v = sourceValue + (value - sourceValue) * fadeWeight;
       } else {
@@ -538,27 +537,28 @@ export class CubismMotion extends ACubismMotion {
         let fin: number;
         let fout: number;
 
-        if (curves[c].fadeInTime < 0.0) {
+        if (curves.at(c).fadeInTime < 0.0) {
           fin = tmpFadeIn;
         } else {
           fin =
-            curves[c].fadeInTime == 0.0
+            curves.at(c).fadeInTime == 0.0
               ? 1.0
               : CubismMath.getEasingSine(
                   (userTimeSeconds - motionQueueEntry.getFadeInStartTime()) /
-                    curves[c].fadeInTime
+                    curves.at(c).fadeInTime
                 );
         }
 
-        if (curves[c].fadeOutTime < 0.0) {
+        if (curves.at(c).fadeOutTime < 0.0) {
           fout = tmpFadeOut;
         } else {
           fout =
-            curves[c].fadeOutTime == 0.0 || motionQueueEntry.getEndTime() < 0.0
+            curves.at(c).fadeOutTime == 0.0 ||
+            motionQueueEntry.getEndTime() < 0.0
               ? 1.0
               : CubismMath.getEasingSine(
                   (motionQueueEntry.getEndTime() - userTimeSeconds) /
-                    curves[c].fadeOutTime
+                    curves.at(c).fadeOutTime
                 );
         }
 
@@ -575,11 +575,11 @@ export class CubismMotion extends ACubismMotion {
       if (eyeBlinkValue != Number.MAX_VALUE) {
         for (
           let i = 0;
-          i < this._eyeBlinkParameterIds.length && i < maxTargetSize;
+          i < this._eyeBlinkParameterIds.getSize() && i < maxTargetSize;
           ++i
         ) {
           const sourceValue: number = model.getParameterValueById(
-            this._eyeBlinkParameterIds[i]
+            this._eyeBlinkParameterIds.at(i)
           );
 
           // モーションでの上書きがあった時にはまばたきは適用しない
@@ -590,18 +590,18 @@ export class CubismMotion extends ACubismMotion {
           const v: number =
             sourceValue + (eyeBlinkValue - sourceValue) * fadeWeight;
 
-          model.setParameterValueById(this._eyeBlinkParameterIds[i], v);
+          model.setParameterValueById(this._eyeBlinkParameterIds.at(i), v);
         }
       }
 
       if (lipSyncValue != Number.MAX_VALUE) {
         for (
           let i = 0;
-          i < this._lipSyncParameterIds.length && i < maxTargetSize;
+          i < this._lipSyncParameterIds.getSize() && i < maxTargetSize;
           ++i
         ) {
           const sourceValue: number = model.getParameterValueById(
-            this._lipSyncParameterIds[i]
+            this._lipSyncParameterIds.at(i)
           );
 
           // モーションでの上書きがあった時にはリップシンクは適用しない
@@ -612,7 +612,7 @@ export class CubismMotion extends ACubismMotion {
           const v: number =
             sourceValue + (lipSyncValue - sourceValue) * fadeWeight;
 
-          model.setParameterValueById(this._lipSyncParameterIds[i], v);
+          model.setParameterValueById(this._lipSyncParameterIds.at(i), v);
         }
       }
     }
@@ -620,12 +620,12 @@ export class CubismMotion extends ACubismMotion {
     for (
       ;
       c < this._motionData.curveCount &&
-      curves[c].type ==
+      curves.at(c).type ==
         CubismMotionCurveTarget.CubismMotionCurveTarget_PartOpacity;
       ++c
     ) {
       // Find parameter index.
-      parameterIndex = model.getParameterIndex(curves[c].id);
+      parameterIndex = model.getParameterIndex(curves.at(c).id);
 
       // Skip curve evaluation if no value in sink.
       if (parameterIndex == -1) {
@@ -650,6 +650,53 @@ export class CubismMotion extends ACubismMotion {
       }
     }
     this._lastWeight = fadeWeight;
+  }
+
+  /**
+   * ループ情報の設定
+   * @param loop ループ情報
+   */
+  public setIsLoop(loop: boolean): void {
+    CubismLogWarning(
+      'setIsLoop() is a deprecated function. Please use setLoop().'
+    );
+    this._isLoop = loop;
+  }
+
+  /**
+   * ループ情報の取得
+   * @return true ループする
+   * @return false ループしない
+   */
+  public isLoop(): boolean {
+    CubismLogWarning(
+      'isLoop() is a deprecated function. Please use getLoop().'
+    );
+    return this._isLoop;
+  }
+
+  /**
+   * ループ時のフェードイン情報の設定
+   * @param loopFadeIn  ループ時のフェードイン情報
+   */
+  public setIsLoopFadeIn(loopFadeIn: boolean): void {
+    CubismLogWarning(
+      'setIsLoopFadeIn() is a deprecated function. Please use setLoopFadeIn().'
+    );
+    this._isLoopFadeIn = loopFadeIn;
+  }
+
+  /**
+   * ループ時のフェードイン情報の取得
+   *
+   * @return  true    する
+   * @return  false   しない
+   */
+  public isLoopFadeIn(): boolean {
+    CubismLogWarning(
+      'isLoopFadeIn() is a deprecated function. Please use getLoopFadeIn().'
+    );
+    return this._isLoopFadeIn;
   }
 
   /**
@@ -698,11 +745,11 @@ export class CubismMotion extends ACubismMotion {
     parameterId: CubismIdHandle,
     value: number
   ): void {
-    const curves: Array<CubismMotionCurve> = this._motionData.curves;
+    const curves: csmVector<CubismMotionCurve> = this._motionData.curves;
 
     for (let i = 0; i < this._motionData.curveCount; ++i) {
-      if (parameterId == curves[i].id) {
-        curves[i].fadeInTime = value;
+      if (parameterId == curves.at(i).id) {
+        curves.at(i).fadeInTime = value;
         return;
       }
     }
@@ -717,11 +764,11 @@ export class CubismMotion extends ACubismMotion {
     parameterId: CubismIdHandle,
     value: number
   ): void {
-    const curves: Array<CubismMotionCurve> = this._motionData.curves;
+    const curves: csmVector<CubismMotionCurve> = this._motionData.curves;
 
     for (let i = 0; i < this._motionData.curveCount; ++i) {
-      if (parameterId == curves[i].id) {
-        curves[i].fadeOutTime = value;
+      if (parameterId == curves.at(i).id) {
+        curves.at(i).fadeOutTime = value;
         return;
       }
     }
@@ -733,11 +780,11 @@ export class CubismMotion extends ACubismMotion {
    * @return   フェードインにかかる時間[秒]
    */
   public getParameterFadeInTime(parameterId: CubismIdHandle): number {
-    const curves: Array<CubismMotionCurve> = this._motionData.curves;
+    const curves: csmVector<CubismMotionCurve> = this._motionData.curves;
 
     for (let i = 0; i < this._motionData.curveCount; ++i) {
-      if (parameterId == curves[i].id) {
-        return curves[i].fadeInTime;
+      if (parameterId == curves.at(i).id) {
+        return curves.at(i).fadeInTime;
       }
     }
 
@@ -751,11 +798,11 @@ export class CubismMotion extends ACubismMotion {
    * @return   フェードアウトにかかる時間[秒]
    */
   public getParameterFadeOutTime(parameterId: CubismIdHandle): number {
-    const curves: Array<CubismMotionCurve> = this._motionData.curves;
+    const curves: csmVector<CubismMotionCurve> = this._motionData.curves;
 
     for (let i = 0; i < this._motionData.curveCount; ++i) {
-      if (parameterId == curves[i].id) {
-        return curves[i].fadeOutTime;
+      if (parameterId == curves.at(i).id) {
+        return curves.at(i).fadeOutTime;
       }
     }
 
@@ -768,8 +815,8 @@ export class CubismMotion extends ACubismMotion {
    * @param lipSyncParameterIds     リップシンクがかかっているパラメータIDのリスト
    */
   public setEffectIds(
-    eyeBlinkParameterIds: Array<CubismIdHandle>,
-    lipSyncParameterIds: Array<CubismIdHandle>
+    eyeBlinkParameterIds: csmVector<CubismIdHandle>,
+    lipSyncParameterIds: csmVector<CubismIdHandle>
   ): void {
     this._eyeBlinkParameterIds = eyeBlinkParameterIds;
     this._lipSyncParameterIds = lipSyncParameterIds;
@@ -893,26 +940,22 @@ export class CubismMotion extends ACubismMotion {
       this._fadeOutSeconds = 1.0;
     }
 
-    updateSize(
-      this._motionData.curves,
+    this._motionData.curves.updateSize(
       this._motionData.curveCount,
       CubismMotionCurve,
       true
     );
-    updateSize(
-      this._motionData.segments,
+    this._motionData.segments.updateSize(
       json.getMotionTotalSegmentCount(),
       CubismMotionSegment,
       true
     );
-    updateSize(
-      this._motionData.points,
+    this._motionData.points.updateSize(
       json.getMotionTotalPointCount(),
       CubismMotionPoint,
       true
     );
-    updateSize(
-      this._motionData.events,
+    this._motionData.events.updateSize(
       this._motionData.eventCount,
       CubismMotionEvent,
       true
@@ -928,15 +971,15 @@ export class CubismMotion extends ACubismMotion {
       ++curveCount
     ) {
       if (json.getMotionCurveTarget(curveCount) == TargetNameModel) {
-        this._motionData.curves[curveCount].type =
+        this._motionData.curves.at(curveCount).type =
           CubismMotionCurveTarget.CubismMotionCurveTarget_Model;
       } else if (json.getMotionCurveTarget(curveCount) == TargetNameParameter) {
-        this._motionData.curves[curveCount].type =
+        this._motionData.curves.at(curveCount).type =
           CubismMotionCurveTarget.CubismMotionCurveTarget_Parameter;
       } else if (
         json.getMotionCurveTarget(curveCount) == TargetNamePartOpacity
       ) {
-        this._motionData.curves[curveCount].type =
+        this._motionData.curves.at(curveCount).type =
           CubismMotionCurveTarget.CubismMotionCurveTarget_PartOpacity;
       } else {
         CubismLogWarning(
@@ -944,16 +987,17 @@ export class CubismMotion extends ACubismMotion {
         );
       }
 
-      this._motionData.curves[curveCount].id =
+      this._motionData.curves.at(curveCount).id =
         json.getMotionCurveId(curveCount);
 
-      this._motionData.curves[curveCount].baseSegmentIndex = totalSegmentCount;
+      this._motionData.curves.at(curveCount).baseSegmentIndex =
+        totalSegmentCount;
 
-      this._motionData.curves[curveCount].fadeInTime =
+      this._motionData.curves.at(curveCount).fadeInTime =
         json.isExistMotionCurveFadeInTime(curveCount)
           ? json.getMotionCurveFadeInTime(curveCount)
           : -1.0;
-      this._motionData.curves[curveCount].fadeOutTime =
+      this._motionData.curves.at(curveCount).fadeOutTime =
         json.isExistMotionCurveFadeOutTime(curveCount)
           ? json.getMotionCurveFadeOutTime(curveCount)
           : -1.0;
@@ -962,20 +1006,21 @@ export class CubismMotion extends ACubismMotion {
       for (
         let segmentPosition = 0;
         segmentPosition < json.getMotionCurveSegmentCount(curveCount);
+
       ) {
         if (segmentPosition == 0) {
-          this._motionData.segments[totalSegmentCount].basePointIndex =
+          this._motionData.segments.at(totalSegmentCount).basePointIndex =
             totalPointCount;
 
-          this._motionData.points[totalPointCount].time =
+          this._motionData.points.at(totalPointCount).time =
             json.getMotionCurveSegment(curveCount, segmentPosition);
-          this._motionData.points[totalPointCount].value =
+          this._motionData.points.at(totalPointCount).value =
             json.getMotionCurveSegment(curveCount, segmentPosition + 1);
 
           totalPointCount += 1;
           segmentPosition += 2;
         } else {
-          this._motionData.segments[totalSegmentCount].basePointIndex =
+          this._motionData.segments.at(totalSegmentCount).basePointIndex =
             totalPointCount - 1;
         }
 
@@ -987,14 +1032,14 @@ export class CubismMotion extends ACubismMotion {
         const segmentType: CubismMotionSegmentType = segment;
         switch (segmentType) {
           case CubismMotionSegmentType.CubismMotionSegmentType_Linear: {
-            this._motionData.segments[totalSegmentCount].segmentType =
+            this._motionData.segments.at(totalSegmentCount).segmentType =
               CubismMotionSegmentType.CubismMotionSegmentType_Linear;
-            this._motionData.segments[totalSegmentCount].evaluate =
+            this._motionData.segments.at(totalSegmentCount).evaluate =
               linearEvaluate;
 
-            this._motionData.points[totalPointCount].time =
+            this._motionData.points.at(totalPointCount).time =
               json.getMotionCurveSegment(curveCount, segmentPosition + 1);
-            this._motionData.points[totalPointCount].value =
+            this._motionData.points.at(totalPointCount).value =
               json.getMotionCurveSegment(curveCount, segmentPosition + 2);
 
             totalPointCount += 1;
@@ -1003,30 +1048,30 @@ export class CubismMotion extends ACubismMotion {
             break;
           }
           case CubismMotionSegmentType.CubismMotionSegmentType_Bezier: {
-            this._motionData.segments[totalSegmentCount].segmentType =
+            this._motionData.segments.at(totalSegmentCount).segmentType =
               CubismMotionSegmentType.CubismMotionSegmentType_Bezier;
 
             if (areBeziersRestructed || UseOldBeziersCurveMotion) {
-              this._motionData.segments[totalSegmentCount].evaluate =
+              this._motionData.segments.at(totalSegmentCount).evaluate =
                 bezierEvaluate;
             } else {
-              this._motionData.segments[totalSegmentCount].evaluate =
+              this._motionData.segments.at(totalSegmentCount).evaluate =
                 bezierEvaluateCardanoInterpretation;
             }
 
-            this._motionData.points[totalPointCount].time =
+            this._motionData.points.at(totalPointCount).time =
               json.getMotionCurveSegment(curveCount, segmentPosition + 1);
-            this._motionData.points[totalPointCount].value =
+            this._motionData.points.at(totalPointCount).value =
               json.getMotionCurveSegment(curveCount, segmentPosition + 2);
 
-            this._motionData.points[totalPointCount + 1].time =
+            this._motionData.points.at(totalPointCount + 1).time =
               json.getMotionCurveSegment(curveCount, segmentPosition + 3);
-            this._motionData.points[totalPointCount + 1].value =
+            this._motionData.points.at(totalPointCount + 1).value =
               json.getMotionCurveSegment(curveCount, segmentPosition + 4);
 
-            this._motionData.points[totalPointCount + 2].time =
+            this._motionData.points.at(totalPointCount + 2).time =
               json.getMotionCurveSegment(curveCount, segmentPosition + 5);
-            this._motionData.points[totalPointCount + 2].value =
+            this._motionData.points.at(totalPointCount + 2).value =
               json.getMotionCurveSegment(curveCount, segmentPosition + 6);
 
             totalPointCount += 3;
@@ -1036,14 +1081,14 @@ export class CubismMotion extends ACubismMotion {
           }
 
           case CubismMotionSegmentType.CubismMotionSegmentType_Stepped: {
-            this._motionData.segments[totalSegmentCount].segmentType =
+            this._motionData.segments.at(totalSegmentCount).segmentType =
               CubismMotionSegmentType.CubismMotionSegmentType_Stepped;
-            this._motionData.segments[totalSegmentCount].evaluate =
+            this._motionData.segments.at(totalSegmentCount).evaluate =
               steppedEvaluate;
 
-            this._motionData.points[totalPointCount].time =
+            this._motionData.points.at(totalPointCount).time =
               json.getMotionCurveSegment(curveCount, segmentPosition + 1);
-            this._motionData.points[totalPointCount].value =
+            this._motionData.points.at(totalPointCount).value =
               json.getMotionCurveSegment(curveCount, segmentPosition + 2);
 
             totalPointCount += 1;
@@ -1053,14 +1098,14 @@ export class CubismMotion extends ACubismMotion {
           }
 
           case CubismMotionSegmentType.CubismMotionSegmentType_InverseStepped: {
-            this._motionData.segments[totalSegmentCount].segmentType =
+            this._motionData.segments.at(totalSegmentCount).segmentType =
               CubismMotionSegmentType.CubismMotionSegmentType_InverseStepped;
-            this._motionData.segments[totalSegmentCount].evaluate =
+            this._motionData.segments.at(totalSegmentCount).evaluate =
               inverseSteppedEvaluate;
 
-            this._motionData.points[totalPointCount].time =
+            this._motionData.points.at(totalPointCount).time =
               json.getMotionCurveSegment(curveCount, segmentPosition + 1);
-            this._motionData.points[totalPointCount].value =
+            this._motionData.points.at(totalPointCount).value =
               json.getMotionCurveSegment(curveCount, segmentPosition + 2);
 
             totalPointCount += 1;
@@ -1074,7 +1119,7 @@ export class CubismMotion extends ACubismMotion {
           }
         }
 
-        ++this._motionData.curves[curveCount].segmentCount;
+        ++this._motionData.curves.at(curveCount).segmentCount;
         ++totalSegmentCount;
       }
     }
@@ -1084,9 +1129,9 @@ export class CubismMotion extends ACubismMotion {
       userdatacount < json.getEventCount();
       ++userdatacount
     ) {
-      this._motionData.events[userdatacount].fireTime =
+      this._motionData.events.at(userdatacount).fireTime =
         json.getEventTime(userdatacount);
-      this._motionData.events[userdatacount].value =
+      this._motionData.events.at(userdatacount).value =
         json.getEventValue(userdatacount);
     }
 
@@ -1107,16 +1152,18 @@ export class CubismMotion extends ACubismMotion {
   public getFiredEvent(
     beforeCheckTimeSeconds: number,
     motionTimeSeconds: number
-  ): Array<string> {
-    updateSize(this._firedEventValues, 0);
+  ): csmVector<csmString> {
+    this._firedEventValues.updateSize(0);
 
     // イベントの発火チェック
     for (let u = 0; u < this._motionData.eventCount; ++u) {
       if (
-        this._motionData.events[u].fireTime > beforeCheckTimeSeconds &&
-        this._motionData.events[u].fireTime <= motionTimeSeconds
+        this._motionData.events.at(u).fireTime > beforeCheckTimeSeconds &&
+        this._motionData.events.at(u).fireTime <= motionTimeSeconds
       ) {
-        this._firedEventValues.push(this._motionData.events[u].value);
+        this._firedEventValues.pushBack(
+          new csmString(this._motionData.events.at(u).value.s)
+        );
       }
     }
 
@@ -1126,18 +1173,18 @@ export class CubismMotion extends ACubismMotion {
   /**
    * 透明度のカーブが存在するかどうかを確認する
    *
-   * @return true  -> キーが存在する
+   * @returns true  -> キーが存在する
    *          false -> キーが存在しない
    */
   public isExistModelOpacity(): boolean {
     for (let i = 0; i < this._motionData.curveCount; i++) {
-      const curve: CubismMotionCurve = this._motionData.curves[i];
+      const curve: CubismMotionCurve = this._motionData.curves.at(i);
 
       if (curve.type != CubismMotionCurveTarget.CubismMotionCurveTarget_Model) {
         continue;
       }
 
-      if (curve.id.getString().localeCompare(IdNameOpacity) == 0) {
+      if (curve.id.getString().s.localeCompare(IdNameOpacity) == 0) {
         return true;
       }
     }
@@ -1148,12 +1195,12 @@ export class CubismMotion extends ACubismMotion {
   /**
    * 透明度のカーブのインデックスを返す
    *
-   * @return success:透明度のカーブのインデックス
+   * @returns success:透明度のカーブのインデックス
    */
   public getModelOpacityIndex(): number {
     if (this.isExistModelOpacity()) {
       for (let i = 0; i < this._motionData.curveCount; i++) {
-        const curve: CubismMotionCurve = this._motionData.curves[i];
+        const curve: CubismMotionCurve = this._motionData.curves.at(i);
 
         if (
           curve.type != CubismMotionCurveTarget.CubismMotionCurveTarget_Model
@@ -1161,7 +1208,7 @@ export class CubismMotion extends ACubismMotion {
           continue;
         }
 
-        if (curve.id.getString().localeCompare(IdNameOpacity) == 0) {
+        if (curve.id.getString().s.localeCompare(IdNameOpacity) == 0) {
           return i;
         }
       }
@@ -1173,15 +1220,15 @@ export class CubismMotion extends ACubismMotion {
    * 透明度のIdを返す
    *
    * @param index モーションカーブのインデックス
-   * @return success:透明度のカーブのインデックス
+   * @returns success:透明度のカーブのインデックス
    */
   public getModelOpacityId(index: number): CubismIdHandle {
     if (index != -1) {
-      const curve: CubismMotionCurve = this._motionData.curves[index];
+      const curve: CubismMotionCurve = this._motionData.curves.at(index);
 
       if (curve.type == CubismMotionCurveTarget.CubismMotionCurveTarget_Model) {
-        if (curve.id.getString().localeCompare(IdNameOpacity) == 0) {
-          return CubismFramework.getIdManager().getId(curve.id.getString());
+        if (curve.id.getString().s.localeCompare(IdNameOpacity) == 0) {
+          return CubismFramework.getIdManager().getId(curve.id.getString().s);
         }
       }
     }
@@ -1192,7 +1239,7 @@ export class CubismMotion extends ACubismMotion {
   /**
    * 現在時間の透明度の値を返す
    *
-   * @return success:モーションの当該時間におけるOpacityの値
+   * @returns success:モーションの当該時間におけるOpacityの値
    */
   public getModelOpacityValue(): number {
     return this._modelOpacity;
@@ -1214,8 +1261,8 @@ export class CubismMotion extends ACubismMotion {
 
   public _motionData: CubismMotionData; // 実際のモーションデータ本体
 
-  public _eyeBlinkParameterIds: Array<CubismIdHandle>; // 自動まばたきを適用するパラメータIDハンドルのリスト。  モデル（モデルセッティング）とパラメータを対応付ける。
-  public _lipSyncParameterIds: Array<CubismIdHandle>; // リップシンクを適用するパラメータIDハンドルのリスト。  モデル（モデルセッティング）とパラメータを対応付ける。
+  public _eyeBlinkParameterIds: csmVector<CubismIdHandle>; // 自動まばたきを適用するパラメータIDハンドルのリスト。  モデル（モデルセッティング）とパラメータを対応付ける。
+  public _lipSyncParameterIds: csmVector<CubismIdHandle>; // リップシンクを適用するパラメータIDハンドルのリスト。  モデル（モデルセッティング）とパラメータを対応付ける。
 
   public _modelCurveIdEyeBlink: CubismIdHandle; // モデルが持つ自動まばたき用パラメータIDのハンドル。  モデルとモーションを対応付ける。
   public _modelCurveIdLipSync: CubismIdHandle; // モデルが持つリップシンク用パラメータIDのハンドル。  モデルとモーションを対応付ける。

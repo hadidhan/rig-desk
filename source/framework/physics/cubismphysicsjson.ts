@@ -300,7 +300,8 @@ export class CubismPhysicsJson {
       .getValueByString(PhysicsSettings)
       .getValueByIndex(physicsSettingIndex)
       .getValueByString(Input)
-      .getVector().length;
+      .getVector()
+      .getSize();
   }
 
   /**
@@ -394,7 +395,8 @@ export class CubismPhysicsJson {
       .getValueByString(PhysicsSettings)
       .getValueByIndex(physicsSettingIndex)
       .getValueByString(Output)
-      .getVector().length;
+      .getVector()
+      .getSize();
   }
 
   /**
@@ -531,7 +533,8 @@ export class CubismPhysicsJson {
       .getValueByString(PhysicsSettings)
       .getValueByIndex(physicsSettingIndex)
       .getValueByString(Vertices)
-      .getVector().length;
+      .getVector()
+      .getSize();
   }
 
   /**

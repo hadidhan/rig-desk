@@ -254,8 +254,7 @@ async function setBgMedia(file: File) {
     $('#bgLayer').replaceChildren(bgMedia.el);
     stage.style.setProperty('--fit', bgFit);
     toast(`Background: ${file.name}`);
-    if (activeTab === 'model') buildModelTab();
-    if (activeTab === 'record') buildRecordTab();
+    buildModelTab(); buildRecordTab();
   } catch (e: any) { URL.revokeObjectURL(url); bgMedia = null; toast(e.message || String(e), true); }
 }
 function clearBgMedia() {
@@ -265,6 +264,7 @@ function clearBgMedia() {
   bgMedia = null;
   $('#bgLayer').replaceChildren();
   if (rec.bg === 'media') rec.bg = 'transparent';
+  buildRecordTab();
 }
 /** Draw the stage background into a recording frame. rect is in GL canvas pixels; tMs picks the GIF frame. */
 function drawBg(ctx: CanvasRenderingContext2D, rect: { x: number; y: number; w: number; h: number }, ow: number, oh: number, tMs?: number) {

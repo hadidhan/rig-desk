@@ -1,5 +1,5 @@
 // Offline cache: app files, shaders, Cubism Core and the face-tracking runtime.
-const VERSION = 'rigdesk-v5';
+const VERSION = 'rigdesk-v6';
 const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest', 'icon.svg', 'icon-192.png', 'icon-512.png'];
 const CORE = 'https://cubism.live2d.com/sdk-web/cubismcore/live2dcubismcore.min.js';
 

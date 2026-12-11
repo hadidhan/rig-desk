@@ -97,11 +97,13 @@ export class DeskModel extends CubismUserModel {
   loopMotion = false;
   time = 0;
   private motionUpdated = false;
+  loadStep = 'Reading model3.json';
   private idleGroup: string | null = null;
 
   static async load(store: FileStore, modelPath: string, gl: WebGL2RenderingContext, w: number, h: number): Promise<DeskModel> {
     const m = new DeskModel();
-    await m.setup(store, modelPath, gl, w, h);
+    try { await m.setup(store, modelPath, gl, w, h); }
+    catch (e: any) { try { m.release(); } catch { /* half-built */ } throw new Error(`${m.loadStep}: ${e?.message || e}`); }
     return m;
   }
 
@@ -119,15 +121,23 @@ export class DeskModel extends CubismUserModel {
     this.setting = new CubismModelSettingJson(ab(sBytes), sBytes.byteLength);
     const refs = this.settingJson.FileReferences || {};
 
+    this.loadStep = `Reading ${refs.Moc || '.moc3 (not listed in model3.json)'}`;
     const moc = this.need(refs.Moc);
+    if (String.fromCharCode(moc[0], moc[1], moc[2], moc[3]) !== 'MOC3') throw new Error('this is not a Cubism .moc3 file, or it is damaged (was the ZIP fully downloaded?)');
+    const core = (globalThis as any).Live2DCubismCore;
+    const latest = core?.Version?.csmGetLatestMocVersion?.();
+    const names: Record<number, string> = { 1: '3.0', 2: '3.3', 3: '4.0', 4: '4.2', 5: '5.0', 6: '5.3' };
+    if (latest && moc[4] > latest) throw new Error(`the model was exported for Cubism ${names[moc[4]] || 'newer than ' + names[latest]}, but the Cubism Core on the web reads up to ${names[latest] || latest}. In Cubism Editor, export again with the SDK version set to ${names[latest] || 'an older version'}.`);
     this.loadModel(ab(moc), false);
     if (!this._model) throw new Error('This .moc3 could not be read. It may be from a newer Cubism version than the loaded Core.');
     const ids = CubismFramework.getIdManager();
 
+    this.loadStep = 'Reading parameter names';
     // Display info (names for params/parts)
     if (refs.DisplayInfo) { const d = this.file(refs.DisplayInfo); if (d) try { this.cdi = readJson(d); } catch { /* ignore */ } }
     this.buildInfo();
 
+    this.loadStep = 'Reading expressions';
     // Expressions
     for (const e of refs.Expressions || []) {
       const d = this.file(e.File);
@@ -137,6 +147,7 @@ export class DeskModel extends CubismUserModel {
       this.rebuildExpression(e.Name);
     }
 
+    this.loadStep = 'Reading physics';
     // Physics
     if (refs.Physics) {
       const d = this.file(refs.Physics);
@@ -175,6 +186,7 @@ export class DeskModel extends CubismUserModel {
     this.setting.getLayoutMap(layout);
     this._modelMatrix.setupFromLayout(layout);
 
+    this.loadStep = 'Reading motions';
     // Motions
     const motions = refs.Motions || {};
     for (const group of Object.keys(motions)) {
@@ -198,10 +210,12 @@ export class DeskModel extends CubismUserModel {
     this.createRenderer();
     const texFiles: string[] = refs.Textures || [];
     for (let i = 0; i < texFiles.length; i++) {
+      this.loadStep = `Loading texture ${texFiles[i]}`;
       const tex = await this.makeTexture(this.need(texFiles[i]));
       this.textures.push(tex);
       this.getRenderer().bindTexture(i, tex);
     }
+    this.loadStep = 'Starting the renderer';
     this.getRenderer().setIsPremultipliedAlpha(true);
     // sharper clipping masks (eyes, mouth) when zoomed in; default is 256
     try { this.getRenderer().setClippingMaskBufferSize(2048); } catch { /* model without masks */ }
@@ -213,8 +227,10 @@ export class DeskModel extends CubismUserModel {
     const url = URL.createObjectURL(new Blob([bytes as BlobPart], { type: 'image/png' }));
     const img = new Image();
     try {
-      await new Promise<void>((res, rej) => { img.onload = () => res(); img.onerror = () => rej(new Error('Texture image could not be decoded')); img.src = url; });
+      await new Promise<void>((res, rej) => { img.onload = () => res(); img.onerror = () => rej(new Error('the image could not be decoded')); img.src = url; });
     } finally { URL.revokeObjectURL(url); }
+    const max = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+    if (img.naturalWidth > max || img.naturalHeight > max) throw new Error(`the texture is ${img.naturalWidth} × ${img.naturalHeight} px but this device's graphics allow at most ${max} px`);
     const tex = gl.createTexture()!;
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);

@@ -72,7 +72,8 @@ const opt = new Option();
 opt.logFunction = (m: string) => console.log(m);
 opt.loggingLevel = LogLevel.LogLevel_Warning;
 CubismFramework.startUp(opt);
-CubismFramework.initialize();
+// 16 MB is the Core default; big rigs (VBridger, many keyforms) need more room
+CubismFramework.initialize(128 * 1024 * 1024);
 const fbo = gl.getParameter(gl.FRAMEBUFFER_BINDING);
 
 let model: DeskModel | null = null;
@@ -303,11 +304,8 @@ function seekVideo(v: HTMLVideoElement, t: number): Promise<void> {
 function setFull(on: boolean) {
   document.body.classList.toggle('full', on);
   $('#hudFull').textContent = on ? 'Show menus' : 'Full view';
-  if (on) document.documentElement.requestFullscreen?.().catch(() => {});
-  else if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
 }
 $('#hudFull').onclick = () => setFull(!document.body.classList.contains('full'));
-document.addEventListener('fullscreenchange', () => { if (!document.fullscreenElement && document.body.classList.contains('full')) setFull(false); });
 window.addEventListener('keydown', (e) => { if (e.key === 'Escape' && document.body.classList.contains('full')) setFull(false); });
 
 // ---------- guide ----------
@@ -390,7 +388,7 @@ window.addEventListener('drop', async (e) => {
 
 async function openZipBlob(blob: Blob, label: string) {
   try {
-    toast('Reading ZIP…');
+    toast('Opening…');
     const entries = await readZip(await blob.arrayBuffer());
     await openEntries(entries, blob, label);
   } catch (e: any) { toast(e.message || String(e), true); }
@@ -425,7 +423,15 @@ async function openEntries(entries: ZipEntry[], zipBlob: Blob | null, label?: st
     saveRecent(modelLabel, toSave).then(renderRecent);
   } catch (e: any) {
     console.error(e);
-    toast(`Could not open: ${e.message || e}`, true);
+    const msg = e?.message || String(e);
+    const details = [`Error: ${msg}`, `Model: ${path}`, `Files: ${entries.length}`,
+      `Device: ${navigator.userAgent}`, `WebGL max texture: ${gl.getParameter(gl.MAX_TEXTURE_SIZE)}`,
+      `Cubism Core: ${((window as any).Live2DCubismCore?.Version?.csmGetVersion?.() >>> 0).toString(16)}`].join('\n');
+    modal((close) => [h('h3', null, 'This model could not be opened'), h('p', null, msg),
+      h('details', null, h('summary', { class: 'muted' }, 'Technical details'), h('pre', { class: 'details' }, details)),
+      h('div', { class: 'row wrap', style: 'margin-top:12px' },
+        h('button', { class: 'btn', onclick: () => navigator.clipboard?.writeText(details).then(() => toast('Copied')).catch(() => toast('Copy not allowed here', true)) }, 'Copy details'),
+        h('button', { class: 'btn primary', onclick: close }, 'Close'))]);
   }
 }
 

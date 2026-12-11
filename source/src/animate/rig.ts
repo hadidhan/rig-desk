@@ -152,11 +152,14 @@ export function applyTemplate(p: Project, id: string) {
   }
   // whole-character motion on the top-level parts
   const target = roots.length === 1 ? roots : roots.filter((r) => !RX.ignore.test(r.name));
+  // several top-level parts move as one: they share one pivot at the bottom of their union
+  const ux0 = Math.min(...target.map((r) => r.x)), ux1 = Math.max(...target.map((r) => r.x + r.w)), uy1 = Math.max(...target.map((r) => r.y + r.h));
+  const shared = { x: (ux0 + ux1) / 2, y: uy1 };
   for (const r of target) {
-    if (id === 'bounce') { r.pivot = { x: r.x + r.w / 2, y: r.y + r.h }; r.behaviors.push({ ...defaultBehavior('bounce'), amp: 7, cycles: 2, squash: 0.6 }); }
-    if (id === 'jelly') { r.pivot = { x: r.x + r.w / 2, y: r.y + r.h }; r.behaviors.push({ ...defaultBehavior('wobble'), amp: 8, cycles: 2 }); }
-    if (id === 'talk') { r.pivot = { x: r.x + r.w / 2, y: r.y + r.h }; r.behaviors.push({ ...defaultBehavior('bounce'), amp: 2, cycles: 4, squash: 0.3 }); }
-    if (id === 'idle' && !layers.some((l) => l.behaviors.some((b) => b.type === 'breathe'))) { r.pivot = { x: r.x + r.w / 2, y: r.y + r.h }; r.behaviors.push({ ...defaultBehavior('breathe'), amp: 1, cycles: p.loop >= 3 ? 2 : 1 }); }
+    if (id === 'bounce') { r.pivot = { ...shared }; r.behaviors.push({ ...defaultBehavior('bounce'), amp: 7, cycles: 2, squash: 0.6 }); }
+    if (id === 'jelly') { r.pivot = { ...shared }; r.behaviors.push({ ...defaultBehavior('wobble'), amp: 8, cycles: 2 }); }
+    if (id === 'talk') { r.pivot = { ...shared }; r.behaviors.push({ ...defaultBehavior('bounce'), amp: 2, cycles: 4, squash: 0.3 }); }
+    if (id === 'idle' && !layers.some((l) => l.behaviors.some((b) => b.type === 'breathe'))) { r.pivot = { ...shared }; r.behaviors.push({ ...defaultBehavior('breathe'), amp: 1, cycles: p.loop >= 3 ? 2 : 1 }); }
   }
 }
 function ancestorMatches(l: Layer, re: RegExp): boolean { return ancestorOf(l).some((a) => re.test(a.name)); }

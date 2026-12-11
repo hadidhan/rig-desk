@@ -1,7 +1,7 @@
 // Rig Desk "Animate" format: layers from a PSD + simple behaviours.
 // Every motion repeats a whole number of times per loop, so exported GIFs loop seamlessly.
 
-export type BehaviorType = 'sway' | 'bend' | 'breathe' | 'bounce' | 'float' | 'blink' | 'talk' | 'spin' | 'look' | 'wobble';
+export type BehaviorType = 'sway' | 'bend' | 'breathe' | 'bounce' | 'float' | 'blink' | 'talk' | 'spin' | 'look' | 'wobble' | 'move';
 
 export interface Behavior {
   type: BehaviorType;
@@ -12,7 +12,19 @@ export interface Behavior {
   role?: 'squash' | 'open' | 'closed';  // blink
   lag?: number;     // bend: wave delay from root to tip (0..1)
   squash?: number;  // bounce: squash & stretch amount (0..1)
+  dir?: number;     // move: direction in degrees (0 = right, 90 = down)
+  ease?: number;    // move: 0 = smooth back-and-forth, 1 = one way then jump back (loops like a conveyor)
 }
+
+export type Prop = 'x' | 'y' | 'rot' | 'sx' | 'sy' | 'op';
+export const PROPS: { id: Prop; label: string; def: number; step: number; unit: string }[] = [
+  { id: 'x', label: 'Move X', def: 0, step: 1, unit: 'px' }, { id: 'y', label: 'Move Y', def: 0, step: 1, unit: 'px' },
+  { id: 'rot', label: 'Rotate', def: 0, step: 0.5, unit: '°' }, { id: 'sx', label: 'Scale X', def: 1, step: 0.01, unit: '×' },
+  { id: 'sy', label: 'Scale Y', def: 1, step: 0.01, unit: '×' }, { id: 'op', label: 'Opacity', def: 1, step: 0.01, unit: '' },
+];
+export interface Key { t: number; v: number; ease: 'linear' | 'smooth' | 'step'; }
+export interface Physics { on: boolean; stiffness: number; damping: number; inertia: number; gravity: number; limit: number; }
+export const defaultPhysics = (): Physics => ({ on: true, stiffness: 40, damping: 5, inertia: 1, gravity: 0, limit: 45 });
 
 export interface Layer {
   id: string;
@@ -28,7 +40,14 @@ export interface Layer {
   depth: number;    // parallax for "look": back -1 … front 1
   behaviors: Behavior[];
   png?: Blob;       // stored image
+  kind?: 'image' | 'folder' | 'bone';  // missing = image or folder (from isGroup)
+  len?: number; angle?: number;        // bones: head = pivot, rest angle (radians, 0 = right), length px
+  base?: { x: number; y: number; rot: number; sx: number; sy: number };   // pose offset that is not animated
+  keys?: Partial<Record<Prop, Key[]>>;
+  physics?: Physics;
+  skin?: string[];  // bone ids this layer's mesh is bound to
 }
+export const isBone = (l: Layer) => l.kind === 'bone';
 
 export interface Project {
   version: 1;
@@ -43,21 +62,22 @@ export interface Project {
 }
 
 export const BEHAVIORS: { type: BehaviorType; label: string; amp: [number, number, number]; unit: string; help: string }[] = [
-  { type: 'sway', label: 'Sway (rotate)', amp: [0, 30, 0.5], unit: '°', help: 'Rotates around the pivot, like a head tilt or a swinging tail.' },
+  { type: 'move', label: 'Move (slide)', amp: [0, 40, 0.5], unit: '%', help: 'Slides along a direction and back, at its own speed. One-way mode loops like a conveyor.' },
+  { type: 'sway', label: 'Rotate (swing)', amp: [0, 30, 0.5], unit: '°', help: 'Rotates around the pivot, like a head tilt or a swinging tail.' },
   { type: 'bend', label: 'Bend (hair, cloth)', amp: [0, 40, 0.5], unit: '%', help: 'Bends from the pivot (root) to the tip like a hair strand or ribbon.' },
   { type: 'breathe', label: 'Breathe', amp: [0, 10, 0.1], unit: '%', help: 'Gently stretches up and down from the pivot.' },
   { type: 'bounce', label: 'Bounce', amp: [0, 20, 0.5], unit: '%', help: 'Hops up and down with squash and stretch. Great for emotes.' },
   { type: 'float', label: 'Float', amp: [0, 10, 0.1], unit: '%', help: 'Drifts up and down softly.' },
   { type: 'wobble', label: 'Wobble (jelly)', amp: [0, 20, 0.5], unit: '%', help: 'Jelly-like squish left and right.' },
-  { type: 'spin', label: 'Spin', amp: [-4, 4, 1], unit: 'turns', help: 'Full turns per loop around the pivot.' },
+  { type: 'spin', label: 'Rotate (spin)', amp: [-4, 4, 1], unit: 'turns', help: 'Full turns per loop around the pivot.' },
   { type: 'look', label: 'Follow look', amp: [0, 3, 0.05], unit: '×', help: 'Moves with the look direction (pointer or wander). Pupils, face parts.' },
   { type: 'blink', label: 'Blink', amp: [0, 1, 1], unit: '', help: 'Squash closes this eye. Or mark an open-eye layer and a closed-eye layer.' },
   { type: 'talk', label: 'Talk (cycle children)', amp: [1, 30, 1], unit: 'fps', help: 'On a group: shows its layers one after another, like mouth frames.' },
 ];
 
 export function defaultBehavior(type: BehaviorType): Behavior {
-  const amp: Record<BehaviorType, number> = { sway: 4, bend: 10, breathe: 1.5, bounce: 6, float: 2, blink: 1, talk: 10, spin: 1, look: 1, wobble: 6 };
-  return { type, amp: amp[type], cycles: type === 'talk' || type === 'spin' ? 1 : type === 'bounce' || type === 'wobble' ? 2 : 1, phase: 0, role: type === 'blink' ? 'squash' : undefined, lag: type === 'bend' ? 0.35 : undefined, squash: type === 'bounce' ? 0.5 : undefined };
+  const amp: Record<BehaviorType, number> = { move: 5, sway: 4, bend: 10, breathe: 1.5, bounce: 6, float: 2, blink: 1, talk: 10, spin: 1, look: 1, wobble: 6 };
+  return { type, amp: amp[type], cycles: type === 'talk' || type === 'spin' ? 1 : type === 'bounce' || type === 'wobble' ? 2 : 1, phase: 0, role: type === 'blink' ? 'squash' : undefined, lag: type === 'bend' ? 0.35 : undefined, squash: type === 'bounce' ? 0.5 : undefined, dir: type === 'move' ? 90 : undefined, ease: type === 'move' ? 0 : undefined };
 }
 
 // ---------- templates ----------
@@ -199,7 +219,37 @@ export function lookAt(p: Project, t: number, pointer: { x: number; y: number })
   return { x: 0, y: 0 };
 }
 
-export function evaluate(p: Project, t: number, pointer = { x: 0, y: 0 }): Pose {
+/** Keyframe value at time t. Keys wrap around the loop so animations repeat without a jump. */
+export function sampleKeys(keys: Key[] | undefined, t: number, loop: number, def: number): number {
+  if (!keys || !keys.length) return def;
+  if (keys.length === 1) return keys[0].v;
+  const ks = keys; // kept sorted by time
+  let i = ks.findIndex((k) => k.t > t);
+  let a: Key, b: Key, span: number, u: number;
+  if (i === -1) { a = ks[ks.length - 1]; b = ks[0]; span = loop - a.t + b.t; u = span > 0 ? (t - a.t) / span : 0; }
+  else if (i === 0) { a = ks[ks.length - 1]; b = ks[0]; span = loop - a.t + b.t; u = span > 0 ? (t + loop - a.t) / span : 0; }
+  else { a = ks[i - 1]; b = ks[i]; span = b.t - a.t; u = span > 0 ? (t - a.t) / span : 0; }
+  if (a.ease === 'step') return a.v;
+  if (a.ease === 'smooth') u = u * u * (3 - 2 * u);
+  return a.v + (b.v - a.v) * u;
+}
+export function setKey(l: Layer, prop: Prop, t: number, v: number, ease: Key['ease'] = 'smooth') {
+  l.keys = l.keys || {};
+  const arr = (l.keys[prop] = l.keys[prop] || []);
+  const near = arr.find((k) => Math.abs(k.t - t) < 1e-3);
+  if (near) near.v = v; else arr.push({ t, v, ease });
+  arr.sort((x, y) => x.t - y.t);
+}
+
+/** Physics state that carries over between frames (spring-pendulum per node). */
+export class Sim {
+  st = new Map<string, { phi: number; om: number; ax: number; ay: number; vx: number; vy: number; ang: number; angV: number; init: boolean }>();
+  reset() { this.st.clear(); }
+}
+
+const angOf = (m: Mat) => Math.atan2(m[1], m[0]);
+
+export function evaluate(p: Project, t: number, pointer = { x: 0, y: 0 }, sim?: Sim, dt = 0): Pose {
   const world = new Map<string, Mat>();
   const alpha = new Map<string, number>();
   const bend: Pose['bend'] = new Map();
@@ -208,21 +258,36 @@ export function evaluate(p: Project, t: number, pointer = { x: 0, y: 0 }): Pose 
   const look = lookAt(p, t, pointer);
   const lookPx = (p.lookAmount / 100) * p.width;
   const f = t / p.loop;
-  const local = (l: Layer): { m: Mat; a: number } => {
-    let rot = 0, sx = 1, sy = 1, tx = 0, ty = 0, a = l.opacity * (l.visible ? 1 : 0);
+  const local = (l: Layer, extraRot: number): { m: Mat; a: number } => {
+    let rot = extraRot, sx = 1, sy = 1, tx = 0, ty = 0, a = l.opacity * (l.visible ? 1 : 0);
+    if (l.base) { tx += l.base.x; ty += l.base.y; rot += (l.base.rot * Math.PI) / 180; sx *= l.base.sx; sy *= l.base.sy; }
+    if (l.keys) {
+      tx += sampleKeys(l.keys.x, t, p.loop, 0); ty += sampleKeys(l.keys.y, t, p.loop, 0);
+      rot += (sampleKeys(l.keys.rot, t, p.loop, 0) * Math.PI) / 180;
+      sx *= sampleKeys(l.keys.sx, t, p.loop, 1); sy *= sampleKeys(l.keys.sy, t, p.loop, 1);
+      a *= sampleKeys(l.keys.op, t, p.loop, 1);
+    }
     tx += look.x * l.depth * lookPx; ty += -look.y * l.depth * lookPx * 0.6;
     for (const b of l.behaviors) {
       const w = Math.sin(TAU * (b.cycles * f + b.phase));
       switch (b.type) {
         case 'sway': rot += (b.amp * Math.PI / 180) * w; break;
         case 'spin': rot += TAU * b.amp * f; break;
+        case 'move': {
+          const d = ((b.dir ?? 90) * Math.PI) / 180;
+          const u = ((b.cycles * f + b.phase) % 1 + 1) % 1;
+          const k = b.ease ? u * 2 - 1 : w;      // one-way sawtooth or smooth back-and-forth
+          const dist = (b.amp / 100) * Math.max(p.width, p.height) * k;
+          tx += Math.cos(d) * dist; ty += Math.sin(d) * dist;
+          break;
+        }
         case 'breathe': sy *= 1 + (b.amp / 100) * (0.5 + 0.5 * w); sx *= 1 - (b.amp / 300) * (0.5 + 0.5 * w); break;
         case 'float': ty += -(b.amp / 100) * p.height * w; break;
         case 'bounce': {
-          const u = ((b.cycles * f + b.phase) % 1 + 1) % 1;        // 0..1 per hop
-          const hop = Math.sin(Math.PI * u);                        // 0 at ground, 1 at top
+          const u = ((b.cycles * f + b.phase) % 1 + 1) % 1;
+          const hop = Math.sin(Math.PI * u);
           ty += -(b.amp / 100) * p.height * hop;
-          const land = Math.max(0, 1 - Math.min(u, 1 - u) * 8);     // squash near the ground
+          const land = Math.max(0, 1 - Math.min(u, 1 - u) * 8);
           const sq = (b.squash ?? 0.5) * 0.25;
           sy *= 1 - sq * land + sq * 0.6 * hop; sx *= 1 + sq * land - sq * 0.3 * hop;
           break;
@@ -251,23 +316,51 @@ export function evaluate(p: Project, t: number, pointer = { x: 0, y: 0 }): Pose 
     m[5] = py + ty - (m[1] * px + m[3] * py);
     return { m, a };
   };
-  const visit = (l: Layer): { m: Mat; a: number } => {
+  const visit = (l: Layer, guard = 0): { m: Mat; a: number } => {
     const got = world.get(l.id);
     if (got) return { m: got, a: alpha.get(l.id)! };
-    const me = local(l);
-    let m = me.m, a = me.a;
-    if (l.parent) {
-      const par = byId.get(l.parent);
-      if (par) {
-        const pw = visit(par);
-        m = mul(pw.m, m); a *= pw.a;
-        // talk: a group shows one child at a time
-        const talk = par.behaviors.find((b) => b.type === 'talk');
-        if (talk) {
-          const kids = p.layers.filter((x) => x.parent === par.id);
-          const idx = Math.floor(t * talk.amp) % Math.max(1, kids.length);
-          if (kids[idx]?.id !== l.id) a = 0;
+    let pw: { m: Mat; a: number } = { m: IDENT, a: 1 };
+    const par = l.parent ? byId.get(l.parent) : undefined;
+    if (par && guard < 64) pw = visit(par, guard + 1);
+    // physics: the node lags behind its parent's motion like a spring-pendulum
+    let extra = 0;
+    if (l.physics?.on && sim) {
+      const ph = l.physics;
+      const anchor = apply(pw.m, l.pivot.x, l.pivot.y);
+      let s0 = sim.st.get(l.id);
+      const pang = angOf(pw.m);
+      if (!s0) { s0 = { phi: 0, om: 0, ax: anchor.x, ay: anchor.y, vx: 0, vy: 0, ang: pang, angV: 0, init: true }; sim.st.set(l.id, s0); }
+      if (dt > 0) {
+        const steps = Math.max(1, Math.ceil(dt / (1 / 120)));
+        const h = dt / steps;
+        const vx = (anchor.x - s0.ax) / dt, vy = (anchor.y - s0.ay) / dt;
+        const accx = s0.init ? 0 : (vx - s0.vx) / dt, accy = s0.init ? 0 : (vy - s0.vy) / dt;
+        let dA = pang - s0.ang; if (dA > Math.PI) dA -= TAU; if (dA < -Math.PI) dA += TAU;
+        const angV = dA / dt, angA = s0.init ? 0 : (angV - s0.angV) / dt;
+        const len = Math.max(20, isBone(l) ? l.len || 60 : Math.hypot(l.w, l.h) / 2);
+        const restDir = isBone(l) ? (l.angle || 0) : Math.atan2(l.y + l.h / 2 - l.pivot.y, l.x + l.w / 2 - l.pivot.x);
+        for (let i = 0; i < steps; i++) {
+          const d = restDir + pang + s0.phi;
+          const dx = Math.cos(d), dy = Math.sin(d);
+          const cross = dx * accy - dy * accx;                  // how hard the anchor's acceleration swings the tip
+          const grav = dx * 1 - dy * 0;                          // gravity pulls the tip toward +y (down)
+          const acc = -ph.stiffness * s0.phi - ph.damping * s0.om - (ph.inertia * cross) / len - ph.inertia * angA * 0.6 + ph.gravity * 20 * grav;
+          s0.om += acc * h; s0.phi += s0.om * h;
+          const lim = (ph.limit * Math.PI) / 180;
+          if (s0.phi > lim) { s0.phi = lim; s0.om = 0; } else if (s0.phi < -lim) { s0.phi = -lim; s0.om = 0; }
         }
+        s0.vx = vx; s0.vy = vy; s0.ax = anchor.x; s0.ay = anchor.y; s0.ang = pang; s0.angV = angV; s0.init = false;
+      }
+      extra = s0.phi;
+    }
+    const me = local(l, extra);
+    let m = mul(pw.m, me.m), a = me.a * pw.a;
+    if (par) {
+      const talk = par.behaviors.find((b) => b.type === 'talk');
+      if (talk) {
+        const kids = p.layers.filter((x) => x.parent === par.id && !isBone(x));
+        const idx = Math.floor(t * talk.amp) % Math.max(1, kids.length);
+        if (kids[idx]?.id !== l.id) a = 0;
       }
     }
     world.set(l.id, m); alpha.set(l.id, a);
@@ -275,6 +368,27 @@ export function evaluate(p: Project, t: number, pointer = { x: 0, y: 0 }): Pose 
   };
   for (const l of p.layers) visit(l);
   return { world, alpha, bend };
+}
+export function apply(m: Mat, x: number, y: number) { return { x: m[0] * x + m[2] * y + m[4], y: m[1] * x + m[3] * y + m[5] }; }
+export function inv(m: Mat): Mat { const d = m[0] * m[3] - m[1] * m[2] || 1; return [m[3] / d, -m[1] / d, -m[2] / d, m[0] / d, (m[2] * m[5] - m[3] * m[4]) / d, (m[1] * m[4] - m[0] * m[5]) / d]; }
+export function boneTail(l: Layer) { const a = l.angle || 0, n = l.len || 60; return { x: l.pivot.x + Math.cos(a) * n, y: l.pivot.y + Math.sin(a) * n }; }
+
+/** Skin weights: each mesh vertex follows its two nearest bones (rest pose). */
+export function skinWeights(l: Layer, bones: Layer[], N: number): { i: number[]; w: number[] }[] {
+  const out: { i: number[]; w: number[] }[] = [];
+  for (let gy = 0; gy <= N; gy++) for (let gx = 0; gx <= N; gx++) {
+    const x = l.x + (gx / N) * l.w, y = l.y + (gy / N) * l.h;
+    const ds = bones.map((b, i) => {
+      const t0 = b.pivot, t1 = boneTail(b);
+      const vx = t1.x - t0.x, vy = t1.y - t0.y, L2 = vx * vx + vy * vy || 1;
+      const u = Math.max(0, Math.min(1, ((x - t0.x) * vx + (y - t0.y) * vy) / L2));
+      return { i, d: Math.hypot(x - (t0.x + vx * u), y - (t0.y + vy * u)) };
+    }).sort((a, b) => a.d - b.d).slice(0, 2);
+    const ws = ds.map((d) => 1 / Math.pow(d.d + 8, 3));
+    const sum = ws.reduce((a, b) => a + b, 0) || 1;
+    out.push({ i: ds.map((d) => d.i), w: ws.map((w) => w / sum) });
+  }
+  return out;
 }
 
 /** Direction from root (pivot) to tip, in layer space. */

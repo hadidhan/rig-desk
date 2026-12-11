@@ -1,6 +1,6 @@
 // WebGL renderer for Animate projects: each layer is a small mesh (so it can bend),
 // drawn with premultiplied alpha, PSD clipping via the stencil buffer, and simple blend modes.
-import { Layer, Pose, Project, bendOffset } from './rig';
+import { Layer, Pose, Project, bendOffset, skinWeights, boneTail } from './rig';
 
 const VS = `#version 300 es
 in vec2 aPos; in vec2 aUv;
@@ -22,6 +22,8 @@ export class AnimRenderer {
   private loc: { pos: number; uv: number; view: WebGLUniformLocation; alpha: WebGLUniformLocation; cut: WebGLUniformLocation };
   private tex = new Map<string, { t: WebGLTexture; w: number; h: number }>();
   private verts = new Float32Array((N + 1) * (N + 1) * 4);
+  private skinCache = new Map<string, { key: string; w: { i: number[]; w: number[] }[] }>();
+  private project: Project | null = null;
 
   constructor(public canvas: HTMLCanvasElement) {
     const gl = canvas.getContext('webgl2', { alpha: true, premultipliedAlpha: true, antialias: true, stencil: true, preserveDrawingBuffer: false }) as WebGL2RenderingContext;
@@ -62,6 +64,7 @@ export class AnimRenderer {
   /** view: canvas px -> clip space. Draws the project's layers in order. */
   draw(p: Project, pose: Pose, view: { sx: number; sy: number; ox: number; oy: number }, bg: [number, number, number, number] = [0, 0, 0, 0]) {
     const gl = this.gl;
+    this.project = p;
     gl.viewport(0, 0, this.canvas.width, this.canvas.height);
     gl.clearColor(bg[0] * bg[3], bg[1] * bg[3], bg[2] * bg[3], bg[3]);
     gl.clearStencil(0);
@@ -75,7 +78,7 @@ export class AnimRenderer {
     gl.vertexAttribPointer(this.loc.pos, 2, gl.FLOAT, false, 16, 0);
     gl.vertexAttribPointer(this.loc.uv, 2, gl.FLOAT, false, 16, 8);
 
-    const draws = p.layers.filter((l) => !l.isGroup);
+    const draws = p.layers.filter((l) => !l.isGroup && l.kind !== 'bone');
     for (let i = 0; i < draws.length; i++) {
       const l = draws[i];
       if (l.clip) continue; // drawn with its base below
@@ -108,6 +111,23 @@ export class AnimRenderer {
     const bends = pose.bend.get(l.id);
     const v = this.verts;
     let k = 0;
+    // mesh bound to bones: every vertex follows its weighted bones (linear blend skinning)
+    const bones = l.skin?.length && this.project ? l.skin.map((id) => this.project!.layers.find((x) => x.id === id)).filter(Boolean) as Layer[] : [];
+    if (bones.length) {
+      const key = `${l.x},${l.y},${l.w},${l.h}|` + bones.map((b) => { const t2 = boneTail(b); return `${b.id}:${b.pivot.x},${b.pivot.y},${t2.x},${t2.y}`; }).join(';');
+      let c = this.skinCache.get(l.id);
+      if (!c || c.key !== key) { c = { key, w: skinWeights(l, bones, N) }; this.skinCache.set(l.id, c); }
+      const mats = bones.map((b) => pose.world.get(b.id)!);
+      let vi = 0;
+      for (let gy = 0; gy <= N; gy++) for (let gx = 0; gx <= N; gx++, vi++) {
+        const u = gx / N, w = gy / N;
+        const x = l.x + u * l.w, y = l.y + w * l.h;
+        let ox = 0, oy = 0;
+        const sw = c.w[vi];
+        for (let j = 0; j < sw.i.length; j++) { const mm = mats[sw.i[j]]; ox += sw.w[j] * (mm[0] * x + mm[2] * y + mm[4]); oy += sw.w[j] * (mm[1] * x + mm[3] * y + mm[5]); }
+        v[k++] = ox; v[k++] = oy; v[k++] = u; v[k++] = w;
+      }
+    } else
     for (let gy = 0; gy <= N; gy++) for (let gx = 0; gx <= N; gx++) {
       const u = gx / N, w = gy / N;
       let x = l.x + u * l.w, y = l.y + w * l.h;

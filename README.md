@@ -16,7 +16,7 @@ A tablet workbench for Live2D models. Open a model ZIP, check it, make quick rev
 
 ## Put it online (GitHub Pages)
 
-1. Create a repository, for example `rig-desk`, and upload everything in this folder (keep the `Shaders/WebGL` folder as it is).
+1. Create a repository, for example `rig-desk`, and upload everything in this folder.
 2. Settings → Pages → Source: *Deploy from a branch*, branch `main`, folder `/ (root)`.
 3. Open `https://<your-name>.github.io/rig-desk/` on the tablet, then *Add to Home screen* / *Install app*.
 

@@ -203,7 +203,7 @@ input.scrub { width: clamp(90px, 22vw, 220px); accent-color: var(--lemon); }
 .tl-time { min-width: 96px; }
 .tl-ease { width: auto; min-height: 34px; font-size: 14px; }
 .btn.rec.on { background: #ff6b5e; color: #fff; border-color: #ff6b5e; }
-.tl-canvas { display: block; width: 100%; height: 112px; touch-action: none; cursor: pointer; }
+.tl-canvas { display: block; width: 100%; height: 144px; touch-action: none; cursor: pointer; }
 body.full #timeline { display: none; }
 .hud-top { top: 10px; bottom: auto !important; }
 .toolchips { display: flex; gap: 6px; flex-wrap: wrap; }
@@ -212,4 +212,17 @@ body.full #timeline { display: none; }
 .mini.on { color: var(--lemon); border-color: #6b5c1c; }
 .layer-list .layer-row { gap: 4px; min-height: 42px; }
 .field.keyed input { border-color: #6b5c1c; }
-@media (max-width: 900px) { #anim main { grid-template-rows: 58% 42%; } .tl-canvas { height: 96px; } }
+@media (max-width: 900px) { #anim main { grid-template-rows: 58% 42%; } .tl-canvas { height: 128px; } }
+/* parenting */
+.handle { flex: none; width: 26px; height: 34px; display: grid; place-items: center; color: var(--mute); cursor: grab; touch-action: none; font-size: 16px; }
+.layer-row.dragging { opacity: .4; }
+.layer-row.drop-in { outline: 2px solid var(--lemon); background: rgba(244,210,60,.12); }
+.layer-row.drop-above { box-shadow: inset 0 3px 0 var(--lemon); }
+.layer-row.drop-below { box-shadow: inset 0 -3px 0 var(--lemon); }
+.drop-top { font-size: 12px; color: var(--mute); text-align: center; padding: 4px; border: 1px dashed transparent; border-radius: 8px; }
+.drop-top.drop-above { border-color: var(--lemon); color: var(--lemon); }
+.drag-ghost { position: fixed; z-index: 80; pointer-events: none; background: var(--lemon); color: var(--lemon-ink); font-weight: 600; font-size: 13px; padding: 6px 10px; border-radius: 8px; box-shadow: 0 6px 18px rgba(0,0,0,.4); }
+.pick-banner { margin-top: 8px; display: flex; gap: 8px; align-items: center; justify-content: space-between; background: rgba(244,210,60,.14); border: 1px solid var(--lemon); color: var(--ink); border-radius: 10px; padding: 8px 10px; font-size: 14px; }
+.pick-banner[hidden] { display: none; }
+.layer-list.picking .layer-row:not(.picking-self) { outline: 1px dashed #6b5c1c; }
+.layer-row.picking-self { opacity: .5; }

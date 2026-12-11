@@ -1,7 +1,7 @@
 // Rig Desk "Animate" format: layers from a PSD + simple behaviours.
 // Every motion repeats a whole number of times per loop, so exported GIFs loop seamlessly.
 
-export type BehaviorType = 'sway' | 'bend' | 'breathe' | 'bounce' | 'float' | 'blink' | 'talk' | 'spin' | 'look' | 'wobble' | 'move';
+export type BehaviorType = 'sway' | 'bend' | 'breathe' | 'bounce' | 'float' | 'blink' | 'talk' | 'spin' | 'look' | 'wobble' | 'move' | 'turn';
 
 export interface Behavior {
   type: BehaviorType;
@@ -16,11 +16,12 @@ export interface Behavior {
   ease?: number;    // move: 0 = smooth back-and-forth, 1 = one way then jump back (loops like a conveyor)
 }
 
-export type Prop = 'x' | 'y' | 'rot' | 'sx' | 'sy' | 'op';
+export type Prop = 'x' | 'y' | 'rot' | 'sx' | 'sy' | 'op' | 'ry' | 'rx';
 export const PROPS: { id: Prop; label: string; def: number; step: number; unit: string }[] = [
   { id: 'x', label: 'Move X', def: 0, step: 1, unit: 'px' }, { id: 'y', label: 'Move Y', def: 0, step: 1, unit: 'px' },
   { id: 'rot', label: 'Rotate', def: 0, step: 0.5, unit: '°' }, { id: 'sx', label: 'Scale X', def: 1, step: 0.01, unit: '×' },
   { id: 'sy', label: 'Scale Y', def: 1, step: 0.01, unit: '×' }, { id: 'op', label: 'Opacity', def: 1, step: 0.01, unit: '' },
+  { id: 'ry', label: 'Turn 3D', def: 0, step: 1, unit: '°' }, { id: 'rx', label: 'Nod 3D', def: 0, step: 1, unit: '°' },
 ];
 export interface Key { t: number; v: number; ease: 'linear' | 'smooth' | 'step'; }
 export interface Physics { on: boolean; stiffness: number; damping: number; inertia: number; gravity: number; limit: number; }
@@ -69,6 +70,7 @@ export const BEHAVIORS: { type: BehaviorType; label: string; amp: [number, numbe
   { type: 'bounce', label: 'Bounce', amp: [0, 20, 0.5], unit: '%', help: 'Hops up and down with squash and stretch. Great for emotes.' },
   { type: 'float', label: 'Float', amp: [0, 10, 0.1], unit: '%', help: 'Drifts up and down softly.' },
   { type: 'wobble', label: 'Wobble (jelly)', amp: [0, 20, 0.5], unit: '%', help: 'Jelly-like squish left and right.' },
+  { type: 'turn', label: 'Turn 3D (look sideways)', amp: [0, 89, 1], unit: '°', help: 'Turns like a 3D head or card: Y = left/right, X = up/down. Parts inside move by their depth, so a face really turns. Set depth on eyes, nose, front hair (+) and back hair (−).' },
   { type: 'spin', label: 'Rotate (spin)', amp: [-4, 4, 1], unit: 'turns', help: 'Full turns per loop around the pivot.' },
   { type: 'look', label: 'Follow look', amp: [0, 3, 0.05], unit: '×', help: 'Moves with the look direction (pointer or wander). Pupils, face parts.' },
   { type: 'blink', label: 'Blink', amp: [0, 1, 1], unit: '', help: 'Squash closes this eye. Or mark an open-eye layer and a closed-eye layer.' },
@@ -76,8 +78,8 @@ export const BEHAVIORS: { type: BehaviorType; label: string; amp: [number, numbe
 ];
 
 export function defaultBehavior(type: BehaviorType): Behavior {
-  const amp: Record<BehaviorType, number> = { move: 5, sway: 4, bend: 10, breathe: 1.5, bounce: 6, float: 2, blink: 1, talk: 10, spin: 1, look: 1, wobble: 6 };
-  return { type, amp: amp[type], cycles: type === 'talk' || type === 'spin' ? 1 : type === 'bounce' || type === 'wobble' ? 2 : 1, phase: 0, role: type === 'blink' ? 'squash' : undefined, lag: type === 'bend' ? 0.35 : undefined, squash: type === 'bounce' ? 0.5 : undefined, dir: type === 'move' ? 90 : undefined, ease: type === 'move' ? 0 : undefined };
+  const amp: Record<BehaviorType, number> = { turn: 25, move: 5, sway: 4, bend: 10, breathe: 1.5, bounce: 6, float: 2, blink: 1, talk: 10, spin: 1, look: 1, wobble: 6 };
+  return { type, amp: amp[type], cycles: type === 'talk' || type === 'spin' ? 1 : type === 'bounce' || type === 'wobble' ? 2 : 1, phase: 0, role: type === 'blink' ? 'squash' : undefined, lag: type === 'bend' ? 0.35 : undefined, squash: type === 'bounce' ? 0.5 : undefined, dir: type === 'move' ? 90 : type === 'turn' ? 0 : undefined, ease: type === 'move' ? 0 : undefined };
 }
 
 // ---------- templates ----------
@@ -258,21 +260,27 @@ export function evaluate(p: Project, t: number, pointer = { x: 0, y: 0 }, sim?: 
   const look = lookAt(p, t, pointer);
   const lookPx = (p.lookAmount / 100) * p.width;
   const f = t / p.loop;
-  const local = (l: Layer, extraRot: number): { m: Mat; a: number } => {
+  const turnW = new Map<string, { y: number; x: number }>(); // accumulated 3D turn (radians) from parents
+  const local = (l: Layer, extraRot: number, inherited: { y: number; x: number }): { m: Mat; a: number; turn: { y: number; x: number } } => {
     let rot = extraRot, sx = 1, sy = 1, tx = 0, ty = 0, a = l.opacity * (l.visible ? 1 : 0);
+    let ry = 0, rx = 0;
     if (l.base) { tx += l.base.x; ty += l.base.y; rot += (l.base.rot * Math.PI) / 180; sx *= l.base.sx; sy *= l.base.sy; }
     if (l.keys) {
       tx += sampleKeys(l.keys.x, t, p.loop, 0); ty += sampleKeys(l.keys.y, t, p.loop, 0);
       rot += (sampleKeys(l.keys.rot, t, p.loop, 0) * Math.PI) / 180;
       sx *= sampleKeys(l.keys.sx, t, p.loop, 1); sy *= sampleKeys(l.keys.sy, t, p.loop, 1);
       a *= sampleKeys(l.keys.op, t, p.loop, 1);
+      ry += (sampleKeys(l.keys.ry, t, p.loop, 0) * Math.PI) / 180;
+      rx += (sampleKeys(l.keys.rx, t, p.loop, 0) * Math.PI) / 180;
     }
+    if (l.base) { ry += (((l.base as any).ry || 0) * Math.PI) / 180; rx += (((l.base as any).rx || 0) * Math.PI) / 180; }
     tx += look.x * l.depth * lookPx; ty += -look.y * l.depth * lookPx * 0.6;
     for (const b of l.behaviors) {
       const w = Math.sin(TAU * (b.cycles * f + b.phase));
       switch (b.type) {
         case 'sway': rot += (b.amp * Math.PI / 180) * w; break;
         case 'spin': rot += TAU * b.amp * f; break;
+        case 'turn': { const a2 = (b.amp * Math.PI / 180) * w; if ((b.dir ?? 0) === 90) rx += a2; else ry += a2; break; }
         case 'move': {
           const d = ((b.dir ?? 90) * Math.PI) / 180;
           const u = ((b.cycles * f + b.phase) % 1 + 1) % 1;
@@ -309,12 +317,18 @@ export function evaluate(p: Project, t: number, pointer = { x: 0, y: 0 }, sim?: 
         }
       }
     }
+    // 3D turn: this layer squashes, and the parent's turn shifts it by its depth (parallax)
+    if (ry) sx *= Math.cos(ry);
+    if (rx) sy *= Math.cos(rx);
+    const shift = (p.width * 0.08);
+    if (inherited.y) tx += Math.sin(inherited.y) * l.depth * shift;
+    if (inherited.x) ty += -Math.sin(inherited.x) * l.depth * shift;
     // M = T(t) * T(P) * R * S * T(-P)
     const c = Math.cos(rot), s = Math.sin(rot), px = l.pivot.x, py = l.pivot.y;
     const m: Mat = [c * sx, s * sx, -s * sy, c * sy, 0, 0];
     m[4] = px + tx - (m[0] * px + m[2] * py);
     m[5] = py + ty - (m[1] * px + m[3] * py);
-    return { m, a };
+    return { m, a, turn: { y: inherited.y + ry, x: inherited.x + rx } };
   };
   const visit = (l: Layer, guard = 0): { m: Mat; a: number } => {
     const got = world.get(l.id);
@@ -353,7 +367,8 @@ export function evaluate(p: Project, t: number, pointer = { x: 0, y: 0 }, sim?: 
       }
       extra = s0.phi;
     }
-    const me = local(l, extra);
+    const me = local(l, extra, (par && turnW.get(par.id)) || { y: 0, x: 0 });
+    turnW.set(l.id, me.turn);
     let m = mul(pw.m, me.m), a = me.a * pw.a;
     if (par) {
       const talk = par.behaviors.find((b) => b.type === 'talk');

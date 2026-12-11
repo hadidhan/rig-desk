@@ -1,5 +1,6 @@
-// Face tracking with MediaPipe Face Landmarker (runs on-device; video never leaves the tablet).
-// Maps ARKit-style blendshapes + head pose onto the standard Live2D parameters.
+// Face tracking with MediaPipe Face Landmarker (on-device; video never leaves the tablet).
+// Works like VTube Studio + VBridger: the camera gives named INPUTS, and a mapping table
+// sends any input to any model parameter with its own input/output range.
 import type { DeskModel } from './model';
 
 const VISION = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.35';
@@ -8,23 +9,102 @@ const dynImport = new Function('u', 'return import(u)') as (u: string) => Promis
 
 export interface TrackSettings {
   mirror: boolean; swapEyes: boolean; flipX: boolean; flipY: boolean; flipZ: boolean;
-  smooth: number; // 0..0.9
-  headGain: number; mouthGain: number; eyeGain: number;
+  linkEyes: boolean; focus: boolean; smooth: number;
 }
+
+export interface MapRow { input: string; param: string; inMin: number; inMax: number; outMin: number; outMax: number; }
+
+/** Computed inputs: [name, min, max, description] */
+export const INPUTS: [string, number, number, string][] = [
+  ['FaceAngleX', -30, 30, 'Head turn'], ['FaceAngleY', -30, 30, 'Head nod'], ['FaceAngleZ', -30, 30, 'Head tilt'],
+  ['EyeOpenLeft', 0, 1, "Model's left eye"], ['EyeOpenRight', 0, 1, "Model's right eye"],
+  ['EyeX', -1, 1, 'Gaze left/right'], ['EyeY', -1, 1, 'Gaze up/down'],
+  ['EyeSquintLeft', 0, 1, 'Squint left'], ['EyeSquintRight', 0, 1, 'Squint right'],
+  ['MouthOpen', 0, 1, 'Mouth open'], ['MouthSmile', -1, 1, 'Smile / frown'],
+  ['JawOpen', 0, 1, 'VBridger: jaw open'], ['MouthX', -1, 1, 'VBridger: mouth sideways'],
+  ['MouthFunnel', 0, 1, 'VBridger: funnel (ooh)'], ['MouthPuckerWiden', -1, 1, 'VBridger: pucker ↔ widen'],
+  ['MouthPressLipOpen', -1, 1, 'VBridger: press ↔ lips open'], ['MouthShrug', 0, 1, 'VBridger: shrug'],
+  ['CheekPuff', 0, 1, 'VBridger: cheek puff'],
+  ['BrowLeftY', -1, 1, 'Left brow'], ['BrowRightY', -1, 1, 'Right brow'], ['BrowInnerUp', 0, 1, 'Inner brows up'],
+  ['BrowAngryLeft', 0, 1, 'Left brow down'], ['BrowAngryRight', 0, 1, 'Right brow down'],
+];
+export const BLENDSHAPES = ['browDownLeft', 'browDownRight', 'browInnerUp', 'browOuterUpLeft', 'browOuterUpRight', 'cheekPuff', 'cheekSquintLeft', 'cheekSquintRight', 'eyeBlinkLeft', 'eyeBlinkRight', 'eyeLookDownLeft', 'eyeLookDownRight', 'eyeLookInLeft', 'eyeLookInRight', 'eyeLookOutLeft', 'eyeLookOutRight', 'eyeLookUpLeft', 'eyeLookUpRight', 'eyeSquintLeft', 'eyeSquintRight', 'eyeWideLeft', 'eyeWideRight', 'jawForward', 'jawLeft', 'jawOpen', 'jawRight', 'mouthClose', 'mouthDimpleLeft', 'mouthDimpleRight', 'mouthFrownLeft', 'mouthFrownRight', 'mouthFunnel', 'mouthLeft', 'mouthLowerDownLeft', 'mouthLowerDownRight', 'mouthPressLeft', 'mouthPressRight', 'mouthPucker', 'mouthRight', 'mouthRollLower', 'mouthRollUpper', 'mouthShrugLower', 'mouthShrugUpper', 'mouthSmileLeft', 'mouthSmileRight', 'mouthStretchLeft', 'mouthStretchRight', 'mouthUpperUpLeft', 'mouthUpperUpRight', 'noseSneerLeft', 'noseSneerRight'];
+
+export function inputRange(name: string): [number, number] {
+  const f = INPUTS.find((x) => x[0] === name);
+  return f ? [f[1], f[2]] : [0, 1];
+}
+
+/** Build a mapping for this model: standard Live2D ids first, then VBridger-style ids found by name. */
+export function autoMapping(model: DeskModel): MapRow[] {
+  const rows: MapRow[] = [];
+  const used = new Set<string>();
+  const add = (input: string, param: string | undefined, inR?: [number, number]) => {
+    if (!param || used.has(param)) return;
+    const p = model.params.find((x) => x.id === param);
+    if (!p) return;
+    const [a, b] = inR || inputRange(input);
+    rows.push({ input, param, inMin: a, inMax: b, outMin: p.min, outMax: p.max });
+    used.add(param);
+  };
+  const find = (re: RegExp, not?: RegExp) => model.params.find((p) => !used.has(p.id) && (re.test(p.id) || re.test(p.name)) && !(not && (not.test(p.id) || not.test(p.name))))?.id;
+  add('FaceAngleX', 'ParamAngleX'); add('FaceAngleY', 'ParamAngleY'); add('FaceAngleZ', 'ParamAngleZ');
+  add('FaceAngleX', 'ParamBodyAngleX'); add('FaceAngleZ', 'ParamBodyAngleZ'); add('FaceAngleY', 'ParamBodyAngleY');
+  add('EyeOpenLeft', 'ParamEyeLOpen'); add('EyeOpenRight', 'ParamEyeROpen');
+  add('EyeX', 'ParamEyeBallX'); add('EyeY', 'ParamEyeBallY');
+  add('MouthOpen', 'ParamMouthOpenY'); add('MouthSmile', 'ParamMouthForm');
+  add('BrowLeftY', 'ParamBrowLY'); add('BrowRightY', 'ParamBrowRY');
+  add('MouthSmile', 'ParamCheek', [0, 1]);
+  // VBridger-style extras (ids differ between riggers, so match by name)
+  add('MouthFunnel', find(/funnel/i));
+  add('MouthPuckerWiden', find(/pucker|widen/i));
+  add('MouthPressLipOpen', find(/press|lip.?open/i));
+  add('MouthShrug', find(/shrug/i));
+  add('MouthX', find(/mouth.?x\b|mouthx/i));
+  add('JawOpen', find(/jaw/i));
+  add('CheekPuff', find(/puff/i));
+  add('EyeSquintLeft', find(/squint.*l\b|squint.?l|l.?squint/i));
+  add('EyeSquintRight', find(/squint.*r\b|squint.?r|r.?squint/i));
+  add('BrowInnerUp', find(/inner/i));
+  add('BrowAngryLeft', find(/brow.*(angry|form).*l\b|browlform/i));
+  add('BrowAngryRight', find(/brow.*(angry|form).*r\b|browrform/i));
+  return rows;
+}
+
+// landmark index sets for the camera overlay
+const EYE_L = [33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246];
+const EYE_R = [263, 249, 390, 373, 374, 380, 381, 382, 362, 398, 384, 385, 386, 387, 388, 466];
+const LIPS = [61, 146, 91, 181, 84, 17, 314, 405, 321, 375, 291, 409, 270, 269, 267, 0, 37, 39, 40, 185];
+const BROWS = [70, 63, 105, 66, 107, 336, 296, 334, 293, 300];
 
 export class FaceTracker {
   video: HTMLVideoElement;
+  overlay: HTMLCanvasElement;
+  inner: HTMLElement; // video + overlay, transformed to focus on the face
+  wrap: HTMLElement;
   private lm: any = null;
   private stream: MediaStream | null = null;
   private lastTime = -1;
-  private values = new Map<string, number>();
   private neutral = { yaw: 0, pitch: 0, roll: 0 };
   private raw = { yaw: 0, pitch: 0, roll: 0 };
+  private eyeCal = { l: { lo: 0.08, hi: 0.55 }, r: { lo: 0.08, hi: 0.55 } };
+  private focus = { s: 1, x: 0, y: 0 };
   running = false;
   faceFound = false;
-  settings: TrackSettings = { mirror: true, swapEyes: false, flipX: false, flipY: false, flipZ: false, smooth: 0.5, headGain: 1, mouthGain: 1, eyeGain: 1 };
+  inputs: Record<string, number> = {};
+  outputs = new Map<string, number>(); // param id -> value
+  rows: MapRow[] = [];
+  settings: TrackSettings = { mirror: true, swapEyes: false, flipX: false, flipY: false, flipZ: false, linkEyes: true, focus: true, smooth: 0.45 };
 
-  constructor(video: HTMLVideoElement) { this.video = video; }
+  constructor() {
+    this.video = document.createElement('video');
+    this.video.playsInline = true; this.video.muted = true;
+    this.overlay = document.createElement('canvas');
+    this.inner = document.createElement('div'); this.inner.className = 'cam-inner';
+    this.inner.append(this.video, this.overlay);
+    this.wrap = document.createElement('div'); this.wrap.className = 'cam';
+    this.wrap.append(this.inner);
+  }
 
   async start(onStatus: (s: string) => void) {
     onStatus('Loading face model…');
@@ -40,7 +120,7 @@ export class FaceTracker {
       catch { this.lm = await vision.FaceLandmarker.createFromOptions(files, opts('CPU')); }
     }
     onStatus('Opening camera…');
-    this.stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } }, audio: false });
+    this.stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
     this.video.srcObject = this.stream;
     await this.video.play();
     this.running = true;
@@ -52,70 +132,148 @@ export class FaceTracker {
     this.stream?.getTracks().forEach((t) => t.stop());
     this.stream = null;
     this.video.srcObject = null;
+    this.overlay.getContext('2d')?.clearRect(0, 0, this.overlay.width, this.overlay.height);
   }
 
-  calibrate() { this.neutral = { ...this.raw }; }
+  calibrate() {
+    this.neutral = { ...this.raw };
+    this.eyeCal = { l: { lo: 0.08, hi: 0.55 }, r: { lo: 0.08, hi: 0.55 } };
+  }
 
-  /** Call every frame; fills model.tracking. */
+  /** Call every frame; fills model.tracking from the mapping table. */
   step(model: DeskModel | null) {
     if (!this.running || !this.lm || !model) return;
-    if (this.video.readyState < 2 || this.video.currentTime === this.lastTime) { this.apply(model); return; }
-    this.lastTime = this.video.currentTime;
-    const res = this.lm.detectForVideo(this.video, performance.now());
-    const bs = res.faceBlendshapes?.[0]?.categories;
-    const mat = res.facialTransformationMatrixes?.[0]?.data;
-    this.faceFound = !!(bs && mat);
-    if (!this.faceFound) { this.apply(model); return; }
-    const b: Record<string, number> = {};
-    for (const c of bs) b[c.categoryName] = c.score;
-    const s = this.settings;
-    const deg = 180 / Math.PI;
-    // rotation part of the column-major 4x4
-    this.raw.yaw = Math.atan2(mat[8], mat[10]) * deg;
-    this.raw.pitch = Math.asin(Math.max(-1, Math.min(1, mat[9]))) * deg;
-    this.raw.roll = Math.atan2(mat[1], mat[0]) * deg;
-    const m = s.mirror ? -1 : 1;
-    const yaw = (this.raw.yaw - this.neutral.yaw) * m * (s.flipX ? -1 : 1) * s.headGain;
-    const pitch = (this.raw.pitch - this.neutral.pitch) * (s.flipY ? -1 : 1) * s.headGain;
-    const roll = (this.raw.roll - this.neutral.roll) * m * (s.flipZ ? -1 : 1) * s.headGain;
-
-    // eyes: MediaPipe names follow the person; swap if your model winks the wrong eye
-    let eyeA = b.eyeBlinkLeft ?? 0, eyeB = b.eyeBlinkRight ?? 0;
-    if (s.mirror !== s.swapEyes) [eyeA, eyeB] = [eyeB, eyeA];
-    const open = (v: number) => clamp((0.72 - v) / (0.5 / s.eyeGain), 0, 1);
-    const smile = ((b.mouthSmileLeft ?? 0) + (b.mouthSmileRight ?? 0)) / 2;
-    const frown = ((b.mouthFrownLeft ?? 0) + (b.mouthFrownRight ?? 0)) / 2;
-    const gazeX = (((b.eyeLookOutLeft ?? 0) - (b.eyeLookInLeft ?? 0)) + ((b.eyeLookInRight ?? 0) - (b.eyeLookOutRight ?? 0))) / 2;
-    const gazeY = (((b.eyeLookUpLeft ?? 0) + (b.eyeLookUpRight ?? 0)) - ((b.eyeLookDownLeft ?? 0) + (b.eyeLookDownRight ?? 0))) / 2;
-    let browA = (b.browInnerUp ?? 0) * 0.6 + (b.browOuterUpLeft ?? 0) - (b.browDownLeft ?? 0);
-    let browB = (b.browInnerUp ?? 0) * 0.6 + (b.browOuterUpRight ?? 0) - (b.browDownRight ?? 0);
-    if (s.mirror !== s.swapEyes) [browA, browB] = [browB, browA];
-
-    const target: Record<string, number> = {
-      ParamAngleX: clamp(yaw, -30, 30), ParamAngleY: clamp(pitch, -30, 30), ParamAngleZ: clamp(roll, -30, 30),
-      ParamBodyAngleX: clamp(yaw * 0.35, -10, 10), ParamBodyAngleZ: clamp(roll * 0.3, -10, 10),
-      ParamEyeLOpen: open(eyeA), ParamEyeROpen: open(eyeB),
-      ParamEyeBallX: clamp(gazeX * -m * 1.6, -1, 1), ParamEyeBallY: clamp(gazeY * 1.6, -1, 1),
-      ParamMouthOpenY: clamp((b.jawOpen ?? 0) * 1.7 * s.mouthGain, 0, 1),
-      ParamMouthForm: clamp((smile - frown) * 1.8, -1, 1),
-      ParamBrowLY: clamp(browA, -1, 1), ParamBrowRY: clamp(browB, -1, 1),
-      ParamCheek: clamp(smile * 1.2, 0, 1),
-    };
-    const k = s.smooth;
-    for (const [id, v] of Object.entries(target)) {
-      const prev = this.values.get(id);
-      this.values.set(id, prev === undefined ? v : prev * k + v * (1 - k));
+    if (this.video.readyState >= 2 && this.video.currentTime !== this.lastTime) {
+      this.lastTime = this.video.currentTime;
+      const res = this.lm.detectForVideo(this.video, performance.now());
+      const bs = res.faceBlendshapes?.[0]?.categories;
+      const mat = res.facialTransformationMatrixes?.[0]?.data;
+      const pts = res.faceLandmarks?.[0];
+      this.faceFound = !!(bs && mat);
+      this.drawOverlay(pts);
+      if (this.faceFound) this.compute(bs, mat);
     }
     this.apply(model);
   }
 
+  private compute(bs: any[], mat: number[]) {
+    const b: Record<string, number> = {};
+    for (const c of bs) b[c.categoryName] = c.score;
+    const s = this.settings;
+    const deg = 180 / Math.PI;
+    this.raw.yaw = Math.atan2(mat[8], mat[10]) * deg;
+    this.raw.pitch = Math.asin(Math.max(-1, Math.min(1, mat[9]))) * deg;
+    this.raw.roll = Math.atan2(mat[1], mat[0]) * deg;
+    const m = s.mirror ? -1 : 1;
+    const swap = s.mirror !== s.swapEyes; // model's left eye = person's right eye in mirror view
+    const L = (a: string) => b[(swap ? a + 'Right' : a + 'Left')] ?? 0;
+    const R = (a: string) => b[(swap ? a + 'Left' : a + 'Right')] ?? 0;
+
+    // eyes: each eye learns its own open/closed range so half-closed lids still read right
+    const eye = (score: number, cal: { lo: number; hi: number }) => {
+      if (score < cal.lo) cal.lo = score; else cal.lo += (score - cal.lo) * 0.002;
+      if (score > cal.hi) cal.hi = score; else cal.hi -= (cal.hi - score) * 0.0004;
+      cal.hi = Math.max(cal.hi, cal.lo + 0.3);
+      const t = (score - cal.lo) / (cal.hi - cal.lo);
+      return 1 - clamp((t - 0.15) / 0.65, 0, 1);
+    };
+    let eL = eye(L('eyeBlink'), this.eyeCal.l), eR = eye(R('eyeBlink'), this.eyeCal.r);
+    if (s.linkEyes && Math.abs(eL - eR) < 0.3) { const a = (eL + eR) / 2; eL = a; eR = a; }
+    const wideL = L('eyeWide'), wideR = R('eyeWide');
+    if (eL > 0.95) eL += wideL * 0.2;
+    if (eR > 0.95) eR += wideR * 0.2;
+
+    const smile = ((b.mouthSmileLeft ?? 0) + (b.mouthSmileRight ?? 0)) / 2;
+    const frown = ((b.mouthFrownLeft ?? 0) + (b.mouthFrownRight ?? 0)) / 2;
+    const gazeX = (((b.eyeLookOutLeft ?? 0) - (b.eyeLookInLeft ?? 0)) + ((b.eyeLookInRight ?? 0) - (b.eyeLookOutRight ?? 0))) / 2;
+    const gazeY = (((b.eyeLookUpLeft ?? 0) + (b.eyeLookUpRight ?? 0)) - ((b.eyeLookDownLeft ?? 0) + (b.eyeLookDownRight ?? 0))) / 2;
+    const jaw = b.jawOpen ?? 0;
+    const press = ((b.mouthPressLeft ?? 0) + (b.mouthPressRight ?? 0)) / 2;
+    const upperUp = ((b.mouthUpperUpLeft ?? 0) + (b.mouthUpperUpRight ?? 0)) / 2;
+    const lowerDown = ((b.mouthLowerDownLeft ?? 0) + (b.mouthLowerDownRight ?? 0)) / 2;
+    const stretch = ((b.mouthStretchLeft ?? 0) + (b.mouthStretchRight ?? 0)) / 2;
+
+    const v: Record<string, number> = {
+      FaceAngleX: (this.raw.yaw - this.neutral.yaw) * m * (s.flipX ? -1 : 1),
+      FaceAngleY: (this.raw.pitch - this.neutral.pitch) * (s.flipY ? -1 : 1),
+      FaceAngleZ: (this.raw.roll - this.neutral.roll) * m * (s.flipZ ? -1 : 1),
+      EyeOpenLeft: eL, EyeOpenRight: eR,
+      EyeX: clamp(gazeX * -m * 1.6, -1, 1), EyeY: clamp(gazeY * 1.6, -1, 1),
+      EyeSquintLeft: L('eyeSquint'), EyeSquintRight: R('eyeSquint'),
+      MouthOpen: clamp(jaw * 1.6 - (b.mouthClose ?? 0) * 0.8 + lowerDown * 0.3, 0, 1),
+      MouthSmile: clamp((smile - frown) * 1.8, -1, 1),
+      JawOpen: clamp(jaw * 1.4, 0, 1),
+      MouthX: clamp(((b.mouthRight ?? 0) - (b.mouthLeft ?? 0)) * 2 * m, -1, 1),
+      MouthFunnel: clamp((b.mouthFunnel ?? 0) * 1.6, 0, 1),
+      MouthPuckerWiden: clamp(stretch * 2 + smile * 0.6 - (b.mouthPucker ?? 0) * 1.6, -1, 1),
+      MouthPressLipOpen: clamp((upperUp + lowerDown) * 1.5 - press * 2 - (b.mouthRollLower ?? 0), -1, 1),
+      MouthShrug: clamp(((b.mouthShrugUpper ?? 0) + (b.mouthShrugLower ?? 0)) * 0.9, 0, 1),
+      CheekPuff: clamp((b.cheekPuff ?? 0) * 2, 0, 1),
+      BrowLeftY: clamp((b.browInnerUp ?? 0) * 0.6 + L('browOuterUp') - L('browDown'), -1, 1),
+      BrowRightY: clamp((b.browInnerUp ?? 0) * 0.6 + R('browOuterUp') - R('browDown'), -1, 1),
+      BrowInnerUp: b.browInnerUp ?? 0,
+      BrowAngryLeft: L('browDown'), BrowAngryRight: R('browDown'),
+    };
+    for (const name of BLENDSHAPES) v['bs:' + name] = b[name] ?? 0;
+    const k = s.smooth;
+    for (const [name, val] of Object.entries(v)) {
+      const prev = this.inputs[name];
+      // eyes react faster than the head so blinks are not swallowed by smoothing
+      const kk = name.startsWith('EyeOpen') ? k * 0.35 : k;
+      this.inputs[name] = prev === undefined ? val : prev * kk + val * (1 - kk);
+    }
+  }
+
   private apply(model: DeskModel) {
     const map = new Map<number, number>();
-    for (const [id, v] of this.values) {
-      const i = model.paramIndex(id);
-      if (i >= 0) map.set(i, v);
+    this.outputs.clear();
+    for (const r of this.rows) {
+      const x = this.inputs[r.input];
+      if (x === undefined) continue;
+      const i = model.paramIndex(r.param);
+      if (i < 0) continue;
+      const t = r.inMax === r.inMin ? 0 : (x - r.inMin) / (r.inMax - r.inMin);
+      const lo = Math.min(r.outMin, r.outMax), hi = Math.max(r.outMin, r.outMax);
+      const out = clamp(r.outMin + t * (r.outMax - r.outMin), lo, hi);
+      map.set(i, out);
+      this.outputs.set(r.param, out);
     }
     model.tracking = map.size ? map : null;
+  }
+
+  private drawOverlay(pts: { x: number; y: number }[] | undefined) {
+    const c = this.overlay, v = this.video;
+    if (c.width !== v.videoWidth) { c.width = v.videoWidth; c.height = v.videoHeight; }
+    const ctx = c.getContext('2d')!;
+    ctx.clearRect(0, 0, c.width, c.height);
+    const s = this.settings;
+    let target = { s: 1, x: 0, y: 0 };
+    if (pts) {
+      const W = c.width, H = c.height;
+      ctx.fillStyle = 'rgba(255,255,255,.35)';
+      for (let i = 0; i < pts.length; i += 3) ctx.fillRect(pts[i].x * W - 1, pts[i].y * H - 1, 2, 2);
+      const loop = (ids: number[], color: string) => {
+        ctx.strokeStyle = color; ctx.lineWidth = Math.max(2, W / 320); ctx.beginPath();
+        ids.forEach((id, k) => { const p = pts[id]; if (!p) return; k ? ctx.lineTo(p.x * W, p.y * H) : ctx.moveTo(p.x * W, p.y * H); });
+        ctx.closePath(); ctx.stroke();
+      };
+      loop(EYE_L, '#f4d23c'); loop(EYE_R, '#f4d23c'); loop(LIPS, '#5fd38d');
+      ctx.fillStyle = '#ff6b5e';
+      for (const id of [468, 473]) { const p = pts[id]; if (p) { ctx.beginPath(); ctx.arc(p.x * W, p.y * H, Math.max(3, W / 200), 0, 7); ctx.fill(); } }
+      ctx.fillStyle = '#9ad0ff';
+      for (const id of BROWS) { const p = pts[id]; if (p) ctx.fillRect(p.x * W - 2, p.y * H - 2, 4, 4); }
+      if (s.focus) {
+        let x0 = 1, y0 = 1, x1 = 0, y1 = 0;
+        for (const p of pts) { if (p.x < x0) x0 = p.x; if (p.x > x1) x1 = p.x; if (p.y < y0) y0 = p.y; if (p.y > y1) y1 = p.y; }
+        const fw = (x1 - x0) * W, fh = (y1 - y0) * H;
+        const sc = Math.min(3.5, Math.max(1, 0.75 * Math.min(W / fw, H / fh)));
+        target = { s: sc, x: (0.5 - (x0 + x1) / 2) * 100, y: (0.5 - (y0 + y1) / 2) * 100 };
+      }
+    }
+    const f = this.focus;
+    f.s += (target.s - f.s) * 0.12; f.x += (target.x - f.x) * 0.12; f.y += (target.y - f.y) * 0.12;
+    this.inner.style.transform = `scale(${f.s}) translate(${f.x}%, ${f.y}%)${s.mirror ? ' scaleX(-1)' : ''}`;
+    if (s.mirror) this.inner.style.transform = `scale(${f.s}) translate(${-f.x}%, ${f.y}%) scaleX(-1)`;
   }
 }
 

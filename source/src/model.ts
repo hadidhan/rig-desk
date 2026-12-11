@@ -78,6 +78,10 @@ export class DeskModel extends CubismUserModel {
   physicsOriginal: string | null = null;
   physicsPath: string | null = null;
   params: ParamInfo[] = [];
+  private pIndex = new Map<string, number>();
+  /** expressions switched on as toggles (can be stacked, like VTube Studio hotkeys) */
+  toggleOn = new Set<string>();
+  private toggleW = new Map<string, number>();
   parts: PartInfo[] = [];
   private lookIds: { id: any; x: number; y: number; xy: number }[] = [];
   textures: WebGLTexture[] = [];
@@ -199,6 +203,8 @@ export class DeskModel extends CubismUserModel {
       this.getRenderer().bindTexture(i, tex);
     }
     this.getRenderer().setIsPremultipliedAlpha(true);
+    // sharper clipping masks (eyes, mouth) when zoomed in; default is 256
+    try { this.getRenderer().setClippingMaskBufferSize(2048); } catch { /* model without masks */ }
     this.getRenderer().startUp(gl);
   }
 
@@ -232,6 +238,7 @@ export class DeskModel extends CubismUserModel {
     for (let i = 0; i < m.getParameterCount(); i++) {
       const id = m.getParameterId(i).getString().s;
       const info = pName.get(id);
+      this.pIndex.set(id, i);
       this.params.push({ index: i, id, name: info?.name || id, group: info?.group || '', min: m.getParameterMinimumValue(i), max: m.getParameterMaximumValue(i), def: m.getParameterDefaultValue(i) });
     }
     this.parts = [];
@@ -243,7 +250,7 @@ export class DeskModel extends CubismUserModel {
 
   get core() { return this._model; }
   get modelMatrix() { return this._modelMatrix; }
-  paramIndex(id: string): number { return this.params.find((p) => p.id === id)?.index ?? -1; }
+  paramIndex(id: string): number { return this.pIndex.get(id) ?? -1; }
   hasPhysics() { return !!this._physics; }
 
   /** Re-create the physics engine from the edited JSON. */
@@ -290,6 +297,29 @@ export class DeskModel extends CubismUserModel {
     m.saveParameters();
   }
 
+  private applyToggles(dt: number) {
+    const m = this._model;
+    const names = new Set([...this.toggleOn, ...this.toggleW.keys()]);
+    for (const name of names) {
+      const json = this.expressionJson.get(name);
+      const target = this.toggleOn.has(name) ? 1 : 0;
+      let w = this.toggleW.get(name) ?? 0;
+      const fade = Math.max(0.05, target ? json?.FadeInTime ?? 0.3 : json?.FadeOutTime ?? 0.3);
+      w += Math.max(-dt / fade, Math.min(dt / fade, target - w));
+      if (!json || (w <= 0 && !target)) { this.toggleW.delete(name); continue; }
+      this.toggleW.set(name, w);
+      for (const p of json.Parameters || []) {
+        const i = this.paramIndex(p.Id);
+        if (i < 0) continue;
+        const v = m.getParameterValueByIndex(i);
+        const blend = p.Blend || 'Add';
+        if (blend === 'Multiply') m.setParameterValueByIndex(i, v * (1 + (p.Value - 1) * w));
+        else if (blend === 'Overwrite') m.setParameterValueByIndex(i, v + (p.Value - v) * w);
+        else m.setParameterValueByIndex(i, v + p.Value * w);
+      }
+    }
+  }
+
   setLookTarget(x: number, y: number) { this._dragManager.set(x, y); }
 
   update(dt: number) {
@@ -314,7 +344,6 @@ export class DeskModel extends CubismUserModel {
     m.saveParameters();
 
     if (this.useBlink && this._eyeBlink && !this.motionUpdated && !this.tracking) this._eyeBlink.updateParameters(m, dt);
-    this._expressionManager?.updateMotion(m, dt);
     this._dragManager.update(dt);
     if (this.useLook && !this.tracking) {
       const dx = this._dragManager.getX(), dy = this._dragManager.getY();
@@ -322,6 +351,9 @@ export class DeskModel extends CubismUserModel {
     }
     if (this.useBreath && this._breath) this._breath.updateParameters(m, dt);
     if (this.tracking) for (const [i, v] of this.tracking) m.setParameterValueByIndex(i, v);
+    // expressions and toggles sit on top of tracking, like in VTube Studio
+    this._expressionManager?.updateMotion(m, dt);
+    this.applyToggles(dt);
     if (this.driver) this.driver(this, dt);
     for (const [i, v] of this.overrides) m.setParameterValueByIndex(i, v);
     if (this.usePhysics && this._physics) this._physics.evaluate(m, dt);

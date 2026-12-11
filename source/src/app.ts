@@ -5,7 +5,7 @@ import { readZip, writeZip, ZipEntry } from './zip';
 import { GifEncoder } from './gif';
 import { WebPAnimator, canEncodeWebP } from './webp';
 import { Mp4Writer, canEncodeMp4 } from './mp4';
-import { FaceTracker } from './tracking';
+import { FaceTracker, INPUTS, BLENDSHAPES, autoMapping, inputRange, MapRow } from './tracking';
 import { listRecent, getRecent, saveRecent, deleteRecent } from './store';
 
 // ---------- tiny DOM helper (text is always set as text, never parsed as HTML) ----------
@@ -58,6 +58,11 @@ async function share(blob: Blob, name: string) {
   } else download(blob, name);
 }
 
+const saved = {
+  get<T>(k: string, d: T): T { try { const v = localStorage.getItem('rigdesk:' + k); return v ? JSON.parse(v) : d; } catch { return d; } },
+  set(k: string, v: unknown) { try { localStorage.setItem('rigdesk:' + k, JSON.stringify(v)); } catch { /* private mode */ } },
+};
+
 // ---------- GL + Cubism ----------
 const canvas = $('#gl') as HTMLCanvasElement;
 const stage = $('#stage');
@@ -75,7 +80,7 @@ let modelLabel = '';
 let sourceBlob: Blob | null = null;
 const view = { z: 1, tx: 0, ty: 0 };
 let paused = false; // clip rendering owns the GL canvas
-let dragMode: 'look' | 'move' = 'look';
+let dragMode: 'look' | 'move' = 'move';
 const dirty = { physics: false, expressions: new Set<string>(), removed: new Set<string>() };
 
 function resize() {
@@ -121,7 +126,7 @@ function fit() {
 }
 
 // ---------- main loop ----------
-const tracker = new FaceTracker(h('video', { playsInline: true, muted: true, class: 'cam' }));
+const tracker = new FaceTracker();
 let last = performance.now(), fpsAcc = 0, fpsN = 0, fpsT = 0;
 let live: LiveRec | null = null;
 function loop(now: number) {
@@ -143,7 +148,7 @@ requestAnimationFrame(loop);
 // ---------- pointer: look / pan / pinch ----------
 const pts = new Map<number, { x: number; y: number }>();
 let pinch: { d: number; cx: number; cy: number } | null = null;
-let lastTap = 0;
+let lastTap = 0, tapStart = { x: 0, y: 0 }, moved = false;
 function local(e: PointerEvent) { const r = stage.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; }
 function lookAt(p: { x: number; y: number }) {
   const r = stage.getBoundingClientRect();
@@ -156,8 +161,9 @@ stage.addEventListener('pointerdown', (e) => {
   pts.set(e.pointerId, p);
   if (pts.size === 1) {
     const t = performance.now();
-    if (t - lastTap < 300) fit();
-    lastTap = t;
+    if (t - lastTap < 300 && Math.hypot(p.x - tapStart.x, p.y - tapStart.y) < 24) { fit(); lastTap = 0; }
+    else lastTap = t;
+    tapStart = p; moved = false;
     if (dragMode === 'look' && e.button === 0) lookAt(p);
   }
   if (pts.size === 2) { model?.setLookTarget(0, 0); pinch = pinchState(); }
@@ -172,6 +178,7 @@ stage.addEventListener('pointermove', (e) => {
   const p = local(e);
   pts.set(e.pointerId, p);
   const H = stage.clientHeight;
+  if (Math.hypot(p.x - tapStart.x, p.y - tapStart.y) > 8) { moved = true; lastTap = 0; }
   if (pts.size === 2 && pinch) {
     const n = pinchState();
     zoomAt(n.cx, n.cy, n.d / Math.max(1, pinch.d));
@@ -182,10 +189,14 @@ stage.addEventListener('pointermove', (e) => {
     else lookAt(p);
   }
 });
-const up = (e: PointerEvent) => { pts.delete(e.pointerId); if (pts.size < 2) pinch = null; if (!pts.size) model?.setLookTarget(0, 0); };
+const up = (e: PointerEvent) => {
+  pts.delete(e.pointerId);
+  if (pts.size < 2) pinch = null;
+  if (!pts.size) { model?.setLookTarget(0, 0); if (moved) lastTap = 0; }
+};
 stage.addEventListener('pointerup', up);
 stage.addEventListener('pointercancel', up);
-stage.addEventListener('wheel', (e) => { e.preventDefault(); const p = { x: e.offsetX, y: e.offsetY }; zoomAt(p.x, p.y, Math.exp(-e.deltaY * 0.0015)); }, { passive: false });
+stage.addEventListener('wheel', (e) => { e.preventDefault(); const p = local(e as any); zoomAt(p.x, p.y, Math.exp(-e.deltaY * 0.0015)); }, { passive: false });
 stage.addEventListener('contextmenu', (e) => e.preventDefault());
 function zoomAt(sx: number, sy: number, k: number) {
   const W = stage.clientWidth, H = stage.clientHeight;
@@ -197,10 +208,122 @@ function zoomAt(sx: number, sy: number, k: number) {
 }
 
 $('#hudFit').onclick = fit;
-$('#hudDrag').onclick = () => { dragMode = dragMode === 'look' ? 'move' : 'look'; $('#hudDrag').textContent = `Drag: ${dragMode === 'look' ? 'Look' : 'Move'}`; };
+$('#hudDrag').onclick = () => { dragMode = dragMode === 'look' ? 'move' : 'look'; $('#hudDrag').textContent = `Drag: ${dragMode === 'look' ? 'Look' : 'Move'}`; toast(dragMode === 'look' ? 'Dragging now makes the model look at your finger' : 'Dragging now moves the model. Pinch to zoom.'); };
 const BGS = ['bg-checker', 'bg-white', 'bg-black', 'bg-green'];
 let bgIndex = 0;
 $('#hudBg').onclick = () => { stage.classList.remove(BGS[bgIndex]); bgIndex = (bgIndex + 1) % BGS.length; stage.classList.add(BGS[bgIndex]); };
+
+// ---------- background image / GIF / video ----------
+interface BgMedia { kind: 'image' | 'gif' | 'video'; el: HTMLImageElement | HTMLVideoElement; url: string; name: string; frames?: { bmp: ImageBitmap; t: number }[]; dur?: number; }
+let bgMedia: BgMedia | null = null;
+let bgFit: 'cover' | 'contain' = 'cover';
+const bgInput = h('input', { type: 'file', accept: 'image/*,video/*,.gif,.mp4,.webm,.mov', hidden: true });
+document.body.append(bgInput);
+bgInput.onchange = () => { const f = bgInput.files?.[0]; bgInput.value = ''; if (f) setBgMedia(f); };
+async function setBgMedia(file: File) {
+  clearBgMedia();
+  const url = URL.createObjectURL(file);
+  try {
+    if (/^video\//.test(file.type) || /\.(mp4|webm|mov)$/i.test(file.name)) {
+      const v = h('video', { src: url, muted: true, loop: true, autoplay: true, playsInline: true });
+      await new Promise<void>((res, rej) => { v.onloadeddata = () => res(); v.onerror = () => rej(new Error('This video cannot be played here')); });
+      v.play().catch(() => {});
+      bgMedia = { kind: 'video', el: v, url, name: file.name };
+    } else {
+      const img = h('img', { src: url, alt: '' });
+      await img.decode();
+      const gif = /gif/i.test(file.type) || /\.gif$/i.test(file.name);
+      bgMedia = { kind: gif ? 'gif' : 'image', el: img, url, name: file.name };
+      const ID = (window as any).ImageDecoder;
+      if (gif && ID) {
+        // decode every GIF frame so recordings follow the GIF's own timing
+        const dec = new ID({ data: await file.arrayBuffer(), type: 'image/gif' });
+        await dec.tracks.ready;
+        const n = dec.tracks.selectedTrack.frameCount;
+        const frames: { bmp: ImageBitmap; t: number }[] = [];
+        let t = 0;
+        for (let i = 0; i < n; i++) {
+          const { image } = await dec.decode({ frameIndex: i });
+          frames.push({ bmp: await createImageBitmap(image), t });
+          t += Math.max(20, (image.duration ?? 100000) / 1000);
+          image.close();
+        }
+        bgMedia.frames = frames; bgMedia.dur = t;
+      }
+    }
+    $('#bgLayer').replaceChildren(bgMedia.el);
+    stage.style.setProperty('--fit', bgFit);
+    toast(`Background: ${file.name}`);
+    if (activeTab === 'model') buildModelTab();
+    if (activeTab === 'record') buildRecordTab();
+  } catch (e: any) { URL.revokeObjectURL(url); bgMedia = null; toast(e.message || String(e), true); }
+}
+function clearBgMedia() {
+  if (!bgMedia) return;
+  bgMedia.frames?.forEach((f) => f.bmp.close());
+  URL.revokeObjectURL(bgMedia.url);
+  bgMedia = null;
+  $('#bgLayer').replaceChildren();
+  if (rec.bg === 'media') rec.bg = 'transparent';
+}
+/** Draw the stage background into a recording frame. rect is in GL canvas pixels; tMs picks the GIF frame. */
+function drawBg(ctx: CanvasRenderingContext2D, rect: { x: number; y: number; w: number; h: number }, ow: number, oh: number, tMs?: number) {
+  if (!bgMedia) return;
+  const el = bgMedia.el;
+  const bw = el instanceof HTMLVideoElement ? el.videoWidth : el.naturalWidth;
+  const bh = el instanceof HTMLVideoElement ? el.videoHeight : el.naturalHeight;
+  if (!bw || !bh) return;
+  const k = stage.clientWidth / canvas.width; // canvas px -> css px
+  const W = stage.clientWidth, H = stage.clientHeight;
+  const sc = bgFit === 'cover' ? Math.max(W / bw, H / bh) : Math.min(W / bw, H / bh);
+  const ox = (W - bw * sc) / 2, oy = (H - bh * sc) / 2;
+  const sx = (rect.x * k - ox) / sc, sy = (rect.y * k - oy) / sc, sw = (rect.w * k) / sc, sh = (rect.h * k) / sc;
+  let src: CanvasImageSource = el;
+  if (bgMedia.frames && tMs !== undefined && bgMedia.dur) {
+    const t = tMs % bgMedia.dur;
+    let f = bgMedia.frames[0];
+    for (const fr of bgMedia.frames) { if (fr.t <= t) f = fr; else break; }
+    src = f.bmp;
+  }
+  // clip the source rect to the picture and move the destination with it
+  const cx0 = Math.max(0, sx), cy0 = Math.max(0, sy), cx1 = Math.min(bw, sx + sw), cy1 = Math.min(bh, sy + sh);
+  if (cx1 <= cx0 || cy1 <= cy0) return;
+  const dx = ((cx0 - sx) / sw) * ow, dy = ((cy0 - sy) / sh) * oh, dw = ((cx1 - cx0) / sw) * ow, dh = ((cy1 - cy0) / sh) * oh;
+  ctx.drawImage(src, cx0, cy0, cx1 - cx0, cy1 - cy0, dx, dy, dw, dh);
+}
+function seekVideo(v: HTMLVideoElement, t: number): Promise<void> {
+  return new Promise((res) => {
+    const done = () => { v.removeEventListener('seeked', done); res(); };
+    v.addEventListener('seeked', done);
+    v.currentTime = t;
+    setTimeout(done, 400);
+  });
+}
+
+// ---------- full view ----------
+function setFull(on: boolean) {
+  document.body.classList.toggle('full', on);
+  $('#hudFull').textContent = on ? 'Show menus' : 'Full view';
+  if (on) document.documentElement.requestFullscreen?.().catch(() => {});
+  else if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+}
+$('#hudFull').onclick = () => setFull(!document.body.classList.contains('full'));
+document.addEventListener('fullscreenchange', () => { if (!document.fullscreenElement && document.body.classList.contains('full')) setFull(false); });
+window.addEventListener('keydown', (e) => { if (e.key === 'Escape' && document.body.classList.contains('full')) setFull(false); });
+
+// ---------- guide ----------
+$('#btnHelp').onclick = () => modal((close) => {
+  const sec = (t: string, ...steps: string[]) => h('details', { class: 'ps' }, h('summary', null, t), h('ol', { class: 'inner guide' }, ...steps.map((x) => h('li', null, x))));
+  return [h('h3', null, 'How to work in Rig Desk'),
+    h('p', { class: 'muted' }, 'Rig Desk never changes your original files. Every edit lives in the app until you tap Export revised ZIP.'),
+    sec('Check a model', 'Open the model ZIP (or drop the folder).', 'Params: drag sliders to test every deformer. Pinned sliders stay put; tap Pin to release.', 'Parts: hide parts to look for holes or clipping.', 'Physics → Shake test: sways the head so hair and accessories move.'),
+    sec('Fix physics that feels wrong', 'Open Physics and expand the group, e.g. "Hair Front".', 'Too stiff → raise Mobility a little (0.9 → 0.95). Too floppy → lower it.', 'Swing too slow → lower Delay. Too fast → raise Delay.', 'Moves too little → raise the output Scale. Too much → lower it.', 'Run Shake test after each change. Reset to original if lost.', 'Model tab → Export revised ZIP. Send that ZIP to the client.'),
+    sec('Add or fix an expression', 'Params: drag the sliders for the look you want (they become pinned).', 'Motion → New from pinned sliders, give it a name.', 'Edit expression: change values, blend (Add / Multiply / Overwrite) and fade times.', 'Export revised ZIP: the expression is added to model3.json.'),
+    sec('Toggles', 'Motion → Toggles, or the Toggles button on the stage.', 'Expressions can be stacked as toggles, like VTube Studio hotkeys.', 'Tap ★ on any parameter in Params to show it as a switch.'),
+    sec('Face tracking (incl. VBridger)', 'Track → Start camera. Look straight ahead, tap Set neutral.', 'The camera zooms to your face: yellow lines = eyes, green = mouth, red dots = pupils.', 'Mapping lists which camera input drives which parameter. VBridger parameters (funnel, pucker/widen, press/lip open, shrug, jaw, mouth X, cheek puff) are found by name.', 'Change In/Out ranges to make a movement stronger or weaker, or flip it by swapping Out min and max.'),
+    sec('Record a clip', 'Record: choose ratio, size and fps. Fit the model inside the yellow frame.', 'Background: transparent, a colour, or your own image / GIF / video (Model tab → Stage background).', 'Pick a motion or "what is on screen now", then Render GIF, WebP or MP4.', 'Live recording captures what you do in real time (tracking, dragging).'),
+    h('div', { class: 'row', style: 'margin-top:10px' }, h('button', { class: 'btn primary', onclick: close }, 'Close'))];
+});
 
 // ---------- tabs ----------
 let activeTab = 'model';
@@ -237,14 +360,32 @@ const onMany = async (input: HTMLInputElement) => {
 inFiles.onchange = () => onMany(inFiles);
 inDir.onchange = () => onMany(inDir);
 
-stage.addEventListener('dragover', (e) => { e.preventDefault(); $('#drop').hidden = false; });
-stage.addEventListener('dragleave', () => ($('#drop').hidden = true));
-stage.addEventListener('drop', async (e) => {
-  e.preventDefault(); $('#drop').hidden = true;
-  const files = [...(e.dataTransfer?.files || [])];
-  if (files.length === 1 && /\.zip$/i.test(files[0].name)) return openZipBlob(files[0], files[0].name.replace(/\.zip$/i, ''));
+let dragDepth = 0;
+const isFileDrag = (e: DragEvent) => [...(e.dataTransfer?.types || [])].includes('Files');
+window.addEventListener('dragenter', (e) => { if (!isFileDrag(e)) return; e.preventDefault(); dragDepth++; $('#drop').hidden = false; });
+window.addEventListener('dragover', (e) => { if (isFileDrag(e)) e.preventDefault(); });
+window.addEventListener('dragleave', (e) => { if (!isFileDrag(e)) return; dragDepth = Math.max(0, dragDepth - 1); if (!dragDepth) $('#drop').hidden = true; });
+window.addEventListener('drop', async (e) => {
+  if (!isFileDrag(e)) return;
+  e.preventDefault(); dragDepth = 0; $('#drop').hidden = true;
+  const items = [...(e.dataTransfer?.items || [])].map((it) => (it as any).webkitGetAsEntry?.()).filter(Boolean);
+  const files: { path: string; file: File }[] = [];
+  const walk = async (entry: any, prefix: string): Promise<void> => {
+    if (entry.isFile) { const f: File = await new Promise((res, rej) => entry.file(res, rej)); files.push({ path: prefix + f.name, file: f }); }
+    else if (entry.isDirectory) {
+      const reader = entry.createReader();
+      let batch: any[];
+      do { batch = await new Promise((res, rej) => reader.readEntries(res, rej)); for (const c of batch) await walk(c, prefix + entry.name + '/'); } while (batch.length);
+    }
+  };
+  try {
+    if (items.length) for (const it of items) await walk(it, '');
+    else for (const f of e.dataTransfer?.files || []) files.push({ path: f.name, file: f });
+  } catch (err: any) { toast(`Could not read the dropped files: ${err.message || err}`, true); return; }
+  if (files.length === 1 && /\.zip$/i.test(files[0].path)) return openZipBlob(files[0].file, files[0].file.name.replace(/\.zip$/i, ''));
+  if (files.length && files.every((f) => /\.(png|jpe?g|webp|gif|mp4|webm|mov)$/i.test(f.path)) && files.length === 1) return setBgMedia(files[0].file);
   const entries: ZipEntry[] = [];
-  for (const f of files) entries.push({ path: f.name, data: new Uint8Array(await f.arrayBuffer()) });
+  for (const f of files) entries.push({ path: f.path, data: new Uint8Array(await f.file.arrayBuffer()) });
   if (entries.length) openEntries(entries, null);
 });
 
@@ -274,6 +415,7 @@ async function openEntries(entries: ZipEntry[], zipBlob: Blob | null, label?: st
     modelLabel = label || baseName(path).replace(/\.model3\.json$/i, '');
     dirty.physics = false; dirty.expressions.clear(); dirty.removed.clear();
     sourceBlob = zipBlob;
+    tracker.rows = saved.get<MapRow[] | null>(`map:${modelLabel}`, null) || autoMapping(m);
     fit();
     $('#empty').hidden = true;
     $('#modelName').textContent = modelLabel;
@@ -353,8 +495,13 @@ function buildModelTab() {
   renderRecent();
 
   const custom = h('input', { type: 'color', value: '#808080', oninput: (e: any) => { stage.style.setProperty('--custom-bg', e.target.value); setBg('bg-custom'); } });
+  const fitSel = h('select', { onchange: (e: any) => { bgFit = e.target.value; stage.style.setProperty('--fit', bgFit); } }, h('option', { value: 'cover', selected: bgFit === 'cover' }, 'Fill (crop)'), h('option', { value: 'contain', selected: bgFit === 'contain' }, 'Fit (whole picture)'));
   b.append(h('h2', null, 'Stage background'), h('div', { class: 'chips' },
     ...[['Checker', 'bg-checker'], ['White', 'bg-white'], ['Black', 'bg-black'], ['Green', 'bg-green']].map(([n, c]) => h('button', { class: 'chip', onclick: () => setBg(c) }, n)), custom),
+    h('div', { class: 'row wrap', style: 'margin-top:8px' },
+      h('button', { class: 'btn', onclick: () => bgInput.click() }, bgMedia ? 'Change picture / video' : 'Picture, GIF or video…'),
+      bgMedia ? h('button', { class: 'btn danger', onclick: () => { clearBgMedia(); buildModelTab(); } }, 'Remove') : null),
+    bgMedia ? h('div', { class: 'row', style: 'margin-top:8px' }, h('span', { class: 'muted grow' }, bgMedia.name), fitSel) : h('p', { class: 'note' }, 'Your own picture, animated GIF or MP4 sits behind the model and can be recorded with it.'),
   h('p', { class: 'note' }, 'Cubism Core and Framework © Live2D Inc., used under the Live2D Proprietary and Open Software licenses.'));
 }
 function setBg(c: string) { stage.classList.remove(...BGS, 'bg-custom'); stage.classList.add(c); const i = BGS.indexOf(c); if (i >= 0) bgIndex = i; }
@@ -398,7 +545,9 @@ function buildParamsTab() {
         if (m.overrides.has(p.index)) { m.overrides.delete(p.index); row.classList.remove('pinned'); }
         else { m.overrides.set(p.index, +range.value); row.classList.add('pinned'); }
       };
-      row.append(h('div', { class: 'name' }, h('span', null, p.name), h('small', null, p.name !== p.id ? p.id : `${fmt(p.min)} … ${fmt(p.max)}`)), range, val, pin);
+      const star = h('button', { class: 'star' + (favToggles().includes(p.id) ? ' on' : ''), title: 'Show as a toggle switch' }, '★');
+      star.onclick = () => { const f = favToggles(); const k = f.indexOf(p.id); if (k >= 0) f.splice(k, 1); else f.push(p.id); saved.set(`toggles:${modelLabel}`, f); star.classList.toggle('on', k < 0); toast(k < 0 ? `${p.name} added to Toggles` : `${p.name} removed from Toggles`); };
+      row.append(h('div', { class: 'name' }, h('span', null, p.name, ' ', star), h('small', null, p.name !== p.id ? p.id : `${fmt(p.min)} … ${fmt(p.max)}`)), range, val, pin);
       b.append(row);
       paramRows.push({ i: p.index, row, range, val });
     }
@@ -451,6 +600,9 @@ function buildMotionTab() {
     c.onclick = () => { m[key] = !m[key]; c.classList.toggle('on', m[key]); };
     return c;
   };
+  const tg = h('div');
+  renderToggles(tg);
+  b.append(h('h2', null, 'Toggles'), tg);
   b.append(h('h2', null, 'Automatic'), h('div', { class: 'chips' }, toggle('Idle motion', 'autoIdle'), toggle('Blink', 'useBlink'), toggle('Breath', 'useBreath'), toggle('Physics', 'usePhysics'), toggle('Follow pointer', 'useLook')));
 
   // expressions
@@ -489,6 +641,52 @@ function buildMotionTab() {
   renderMo();
   b.append(moWrap);
 }
+
+// ---- Toggles: expressions that stack (like VTube Studio hotkeys) + switch-like parameters ----
+const TOGGLE_RE = /toggle|switch|on.?off|hide|show|\btog|切替|切り替え|オン|オフ|表示/i;
+function favToggles(): string[] { return saved.get<string[]>(`toggles:${modelLabel}`, []); }
+function toggleParams() {
+  if (!model) return [];
+  const fav = favToggles();
+  return model.params.filter((p) => fav.includes(p.id) || (fav.length === 0 && (TOGGLE_RE.test(p.id) || TOGGLE_RE.test(p.name) || TOGGLE_RE.test(p.group))));
+}
+function renderToggles(el: HTMLElement) {
+  el.replaceChildren();
+  if (!model) { el.append(h('p', { class: 'note' }, 'Open a model first.')); return; }
+  const m = model;
+  const ex = [...m.expressionJson.keys()];
+  const params = toggleParams();
+  if (ex.length) {
+    const wrap = h('div', { class: 'chips' });
+    for (const name of ex) {
+      const c = h('button', { class: 'chip' + (m.toggleOn.has(name) ? ' on' : '') }, name);
+      c.onclick = () => { if (m.toggleOn.has(name)) m.toggleOn.delete(name); else m.toggleOn.add(name); c.classList.toggle('on', m.toggleOn.has(name)); };
+      wrap.append(c);
+    }
+    el.append(h('div', { class: 'muted', style: 'margin-bottom:6px' }, 'Expressions (several can be on at once)'), wrap);
+  }
+  if (params.length) {
+    const wrap = h('div', { class: 'chips' });
+    for (const p of params) {
+      const on = m.overrides.get(p.index) === p.max;
+      const c = h('button', { class: 'chip' + (on ? ' on' : '') }, p.name);
+      c.onclick = () => {
+        const isOn = m.overrides.get(p.index) === p.max;
+        if (isOn) m.overrides.delete(p.index); else m.overrides.set(p.index, p.max);
+        c.classList.toggle('on', !isOn);
+      };
+      wrap.append(c);
+    }
+    el.append(h('div', { class: 'muted', style: 'margin:10px 0 6px' }, 'Switch parameters'), wrap);
+  }
+  if (!ex.length && !params.length) el.append(h('p', { class: 'note' }, 'No toggles found. In Params, tap ★ on any parameter to make it a switch here.'));
+  else el.append(h('p', { class: 'note' }, 'Tap ★ in Params to choose which parameters appear here.'));
+}
+$('#hudToggles').onclick = () => {
+  const pop = $('#togglePop');
+  pop.hidden = !pop.hidden;
+  if (!pop.hidden) { renderToggles(pop); pop.prepend(h('div', { class: 'row' }, h('strong', { class: 'grow' }, 'Toggles'), h('button', { class: 'btn small', onclick: () => (pop.hidden = true) }, 'Close'))); }
+};
 
 function newExpressionFromPins(editor: HTMLElement, after: () => void) {
   const m = model!;
@@ -685,8 +883,9 @@ class LiveRec {
   }
   capture(_now: number) {
     const r = frameRect();
-    this.ctx.fillStyle = rec.bg === 'transparent' ? rec.color : rec.color;
+    this.ctx.fillStyle = rec.color;
     this.ctx.fillRect(0, 0, this.out.width, this.out.height);
+    if (rec.bg === 'media') drawBg(this.ctx, r, this.out.width, this.out.height);
     this.ctx.drawImage(canvas, r.x, r.y, r.w, r.h, 0, 0, this.out.width, this.out.height);
   }
   stop(): Promise<Blob> {
@@ -714,7 +913,10 @@ function buildRecordTab() {
     h('p', { class: 'note' }, 'Move and zoom the model inside the yellow frame. Two fingers to move, pinch to zoom.'),
     h('div', { class: 'grid2' }, h('label', { class: 'field' }, 'Long edge', sel('size', [360, 480, 720, 1080], ' px')), h('label', { class: 'field' }, 'Frame rate', sel('fps', [12, 15, 24, 30, 60], ' fps'))));
   const color = h('input', { type: 'color', value: rec.color, oninput: (e: any) => (rec.color = e.target.value) });
-  b.append(h('h2', null, 'Background'), h('div', { class: 'row' }, chipSet([['Transparent', 'transparent'], ['Colour', 'color']], 'bg'), color),
+  const bgOpts: [string, string][] = [['Transparent', 'transparent'], ['Colour', 'color']];
+  if (bgMedia) bgOpts.push(['Stage picture / video', 'media']);
+  b.append(h('h2', null, 'Background'), h('div', { class: 'row wrap' }, chipSet(bgOpts, 'bg'), color),
+    h('p', { class: 'note' }, bgMedia ? 'Stage picture / video records your background with the model (a video or GIF plays along in time).' : 'Add your own picture, GIF or video in Model → Stage background to record it behind the model.'),
     h('p', { class: 'note' }, 'GIF and WebP keep transparency. MP4 cannot, so it uses the colour. In GIF, soft edges are blended onto the colour.'));
 
   // clip
@@ -770,6 +972,10 @@ async function renderClip(kind: 'gif' | 'webp' | 'mp4', prog: HTMLElement, statu
   const n = Math.max(1, Math.round(duration * fps));
   const { w: ow, h: oh } = outSize();
   const transparent = rec.bg === 'transparent' && kind !== 'mp4';
+  const useMedia = rec.bg === 'media' && !!bgMedia;
+  const bgVideo = useMedia && bgMedia!.el instanceof HTMLVideoElement ? (bgMedia!.el as HTMLVideoElement) : null;
+  const bgStart = bgVideo ? bgVideo.currentTime : 0;
+  bgVideo?.pause();
   if (kind === 'gif' && ow * oh * n * 4 > 700 * 1048576) { toast('Too long for GIF at this size. Lower the size, fps or length.', true); return; }
   const out = h('canvas', { width: ow, height: oh });
   const ctx = out.getContext('2d', { willReadFrequently: kind === 'gif' })!;
@@ -799,10 +1005,12 @@ async function renderClip(kind: 'gif' | 'webp' | 'mp4', prog: HTMLElement, statu
     const rect = frameRect();
     for (let i = 0; i < n; i++) {
       if (cancelRender) throw new Error('cancelled');
+      if (bgVideo && bgVideo.duration) await seekVideo(bgVideo, (bgStart + i / fps) % bgVideo.duration);
       m.update(dt);
       drawFrame();
       ctx.clearRect(0, 0, ow, oh);
       if (!transparent) { ctx.fillStyle = rec.color; ctx.fillRect(0, 0, ow, oh); }
+      if (useMedia) drawBg(ctx, rect, ow, oh, (i * 1000) / fps);
       ctx.drawImage(canvas, rect.x, rect.y, rect.w, rect.h, 0, 0, ow, oh);
       if (kind === 'gif') gifFrames.push(ctx.getImageData(0, 0, ow, oh).data);
       else if (webp) {
@@ -854,11 +1062,14 @@ async function renderClip(kind: 'gif' | 'webp' | 'mp4', prog: HTMLElement, statu
     bar.style.width = '0';
   } finally {
     m.useLook = savedLook; m.loopMotion = savedLoop;
+    bgVideo?.play().catch(() => {});
     paused = false; last = performance.now();
   }
 }
 
 // ---- Track ----
+let trackTimer = 0;
+function saveMapping() { if (model) saved.set(`map:${modelLabel}`, tracker.rows); }
 function buildTrackTab() {
   const b = body('track');
   b.replaceChildren();
@@ -866,24 +1077,67 @@ function buildTrackTab() {
   const dot = h('span', { class: 'dot' + (tracker.running ? (tracker.faceFound ? ' ok' : ' bad') : '') });
   const state = h('span', null, tracker.running ? 'Tracking' : 'Camera off');
   const btn = h('button', { class: 'btn primary' }, tracker.running ? 'Stop camera' : 'Start camera');
-  tracker.video.classList.toggle('mirror', s.mirror);
   btn.onclick = async () => {
     if (tracker.running) { tracker.stop(); if (model) model.tracking = null; btn.textContent = 'Start camera'; state.textContent = 'Camera off'; return; }
     btn.disabled = true;
-    try { await tracker.start((t) => (state.textContent = t)); btn.textContent = 'Stop camera'; setTimeout(() => tracker.calibrate(), 1200); }
+    try { await tracker.start((t) => (state.textContent = t)); btn.textContent = 'Stop camera'; setTimeout(() => tracker.calibrate(), 1500); }
     catch (e: any) { state.textContent = `Could not start: ${e.message || e}`; }
     btn.disabled = false;
   };
-  const chk = (label: string, key: keyof typeof s) => h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: !!s[key], onchange: (e: any) => { (s as any)[key] = e.target.checked; tracker.video.classList.toggle('mirror', s.mirror); } }), label);
-  const sl = (label: string, key: keyof typeof s, min: number, max: number, step: number) => h('label', { class: 'field' }, label, h('input', { type: 'range', min, max, step, value: s[key] as number, oninput: (e: any) => ((s as any)[key] = +e.target.value) }));
-  b.append(h('div', { class: 'row' }, dot, state), h('div', { style: 'margin:10px 0' }, tracker.video),
-    h('div', { class: 'row wrap' }, btn, h('button', { class: 'btn', onclick: () => { tracker.calibrate(); toast('Neutral pose set'); } }, 'Set neutral')),
-    h('p', { class: 'note' }, 'Face tracking runs on this tablet. Video is not uploaded anywhere. Look straight ahead and tap Set neutral.'),
-    h('h2', null, 'Direction'), chk('Mirror (like VTube Studio)', 'mirror'), chk('Swap eyes', 'swapEyes'),
+  const chk = (label: string, key: keyof typeof s) => h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: !!s[key], onchange: (e: any) => { (s as any)[key] = e.target.checked; } }), label);
+  const meter = (label: string) => { const i = h('i'); return { el: h('div', { class: 'meter' }, h('span', null, label), h('div', { class: 'progress' }, i)), i }; };
+  const mEL = meter('Eye L'), mER = meter('Eye R'), mMo = meter('Mouth');
+  b.append(h('div', { class: 'row' }, dot, state), h('div', { style: 'margin:10px 0 6px' }, tracker.wrap),
+    h('div', { class: 'meters' }, mEL.el, mER.el, mMo.el),
+    h('div', { class: 'row wrap', style: 'margin-top:8px' }, btn, h('button', { class: 'btn', onclick: () => { tracker.calibrate(); toast('Neutral pose set. Blink a few times so the eyes learn your range.'); } }, 'Set neutral')),
+    h('p', { class: 'note' }, 'Runs on this tablet; video is not uploaded. Yellow = eyes, green = mouth, red = pupils. If an eye line does not sit on your eye, the model will not blink right: add light on your face or move closer.'),
+    h('h2', null, 'Camera'), chk('Zoom the preview to my face', 'focus'), chk('Mirror (like VTube Studio)', 'mirror'), chk('Link eyes (blink together unless one is clearly shut)', 'linkEyes'), chk('Swap eyes', 'swapEyes'),
     h('div', { class: 'chips' }, chk('Flip turn (X)', 'flipX'), chk('Flip nod (Y)', 'flipY'), chk('Flip tilt (Z)', 'flipZ')),
-    h('h2', null, 'Feel'), sl('Smoothing', 'smooth', 0, 0.9, 0.05), sl('Head range', 'headGain', 0.3, 2.5, 0.05), sl('Mouth open', 'mouthGain', 0.3, 2.5, 0.05), sl('Eye sensitivity', 'eyeGain', 0.5, 2, 0.05));
-  clearInterval((buildTrackTab as any)._t);
-  (buildTrackTab as any)._t = setInterval(() => { dot.className = 'dot' + (tracker.running ? (tracker.faceFound ? ' ok' : ' bad') : ''); }, 400);
+    h('label', { class: 'field', style: 'margin-top:6px' }, 'Smoothing', h('input', { type: 'range', min: 0, max: 0.9, step: 0.05, value: s.smooth, oninput: (e: any) => (s.smooth = +e.target.value) })));
+
+  // mapping table
+  const list = h('div');
+  const bars: { r: MapRow; i: HTMLElement; v: HTMLElement }[] = [];
+  const renderRows = () => {
+    list.replaceChildren(); bars.length = 0;
+    if (!model) { list.append(h('p', { class: 'note' }, 'Open a model to set up the mapping.')); return; }
+    tracker.rows.forEach((r, k) => {
+      const inSel = h('select', { onchange: () => { r.input = inSel.value; [r.inMin, r.inMax] = inputRange(r.input); renderRows(); saveMapping(); } },
+        h('optgroup', { label: 'Tracking inputs' }, ...INPUTS.map(([n, , , d]) => h('option', { value: n, selected: r.input === n }, `${n} · ${d}`))),
+        h('optgroup', { label: 'Raw face blendshapes' }, ...BLENDSHAPES.map((n) => h('option', { value: 'bs:' + n, selected: r.input === 'bs:' + n }, n))));
+      const outSel = h('select', { onchange: () => { r.param = outSel.value; const p = model!.params.find((x) => x.id === r.param); if (p) { r.outMin = p.min; r.outMax = p.max; } renderRows(); saveMapping(); } },
+        ...model!.params.map((p) => h('option', { value: p.id, selected: p.id === r.param }, p.name === p.id ? p.id : `${p.name} (${p.id})`)));
+      const n = (key: 'inMin' | 'inMax' | 'outMin' | 'outMax') => h('input', { type: 'number', step: 0.1, value: r[key], oninput: (e: any) => { if (e.target.value !== '' && !isNaN(+e.target.value)) { r[key] = +e.target.value; saveMapping(); } } });
+      const i = h('i'), v = h('span', { class: 'mono' }, '');
+      bars.push({ r, i, v });
+      list.append(h('div', { class: 'maprow' },
+        h('div', { class: 'row' }, inSel, h('span', { class: 'arrow' }, '→'), outSel, h('button', { class: 'btn small danger', title: 'Remove', onclick: () => { tracker.rows.splice(k, 1); renderRows(); saveMapping(); } }, '✕')),
+        h('div', { class: 'grid4' }, h('label', { class: 'field' }, 'In min', n('inMin')), h('label', { class: 'field' }, 'In max', n('inMax')), h('label', { class: 'field' }, 'Out min', n('outMin')), h('label', { class: 'field' }, 'Out max', n('outMax'))),
+        h('div', { class: 'row' }, h('div', { class: 'progress grow' }, i), v)));
+    });
+  };
+  renderRows();
+  b.append(h('h2', null, 'Mapping (VTube Studio + VBridger style)'),
+    h('p', { class: 'note' }, 'Each row: a camera input drives one model parameter. Swap Out min and max to flip a movement. Narrow In min/max to make it react sooner. Saved for this model on this device.'),
+    h('div', { class: 'row wrap' },
+      h('button', { class: 'btn small', onclick: () => { if (!model) return; const p = model.params[0]; tracker.rows.push({ input: 'MouthOpen', param: p.id, inMin: 0, inMax: 1, outMin: p.min, outMax: p.max }); renderRows(); saveMapping(); } }, 'Add mapping'),
+      h('button', { class: 'btn small', onclick: () => { if (!model) return; tracker.rows = autoMapping(model); renderRows(); saveMapping(); toast(`Auto-mapped ${tracker.rows.length} parameters`); } }, 'Auto-map again')),
+    list);
+
+  clearInterval(trackTimer);
+  trackTimer = window.setInterval(() => {
+    if (activeTab !== 'track') return;
+    dot.className = 'dot' + (tracker.running ? (tracker.faceFound ? ' ok' : ' bad') : '');
+    const inp = tracker.inputs;
+    mEL.i.style.width = `${(inp.EyeOpenLeft ?? 0) * 100}%`; mER.i.style.width = `${(inp.EyeOpenRight ?? 0) * 100}%`; mMo.i.style.width = `${(inp.MouthOpen ?? 0) * 100}%`;
+    for (const { r, i, v } of bars) {
+      const out = tracker.outputs.get(r.param);
+      if (out === undefined) { v.textContent = '–'; i.style.width = '0'; continue; }
+      const lo = Math.min(r.outMin, r.outMax), hi = Math.max(r.outMin, r.outMax);
+      i.style.width = `${hi > lo ? ((out - lo) / (hi - lo)) * 100 : 0}%`;
+      v.textContent = fmt(out);
+    }
+  }, 120);
 }
 
 buildAll();

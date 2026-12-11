@@ -11,6 +11,7 @@ export interface TrackSettings {
   mirror: boolean; swapEyes: boolean; flipX: boolean; flipY: boolean; flipZ: boolean;
   linkEyes: boolean; focus: boolean; smooth: number;
   lockGaze: boolean; eyeContact: number;
+  puffGain: number; tongueGain: number; // set by "Teach"
 }
 
 export interface MapRow { input: string; param: string; inMin: number; inMax: number; outMin: number; outMax: number; }
@@ -26,6 +27,7 @@ export const INPUTS: [string, number, number, string][] = [
   ['MouthFunnel', 0, 1, 'VBridger: funnel (ooh)'], ['MouthPuckerWiden', -1, 1, 'VBridger: pucker ↔ widen'],
   ['MouthPressLipOpen', -1, 1, 'VBridger: press ↔ lips open'], ['MouthShrug', 0, 1, 'VBridger: shrug'],
   ['CheekPuff', 0, 1, 'VBridger: cheek puff'],
+  ['TongueOut', 0, 1, 'VBridger: tongue out'],
   ['BrowLeftY', -1, 1, 'Left brow'], ['BrowRightY', -1, 1, 'Right brow'], ['BrowInnerUp', 0, 1, 'Inner brows up'],
   ['BrowAngryLeft', 0, 1, 'Left brow down'], ['BrowAngryRight', 0, 1, 'Right brow down'],
 ];
@@ -66,6 +68,7 @@ export function autoMapping(model: DeskModel): MapRow[] {
   add('MouthX', find(/mouth.?x\b|mouthx/i));
   add('JawOpen', find(/jaw/i));
   add('CheekPuff', find(/puff/i));
+  add('TongueOut', find(/tongue/i));
   add('EyeSquintLeft', find(/squint.*l\b|squint.?l|l.?squint/i));
   add('EyeSquintRight', find(/squint.*r\b|squint.?r|r.?squint/i));
   add('BrowInnerUp', find(/inner/i));
@@ -91,6 +94,11 @@ export class FaceTracker {
   private lastRaw: Record<string, number> = {};
   private base: Record<string, number> = {}; // neutral face, subtracted from mouth/cheek/brow shapes
   private gaze0 = { x: 0, y: 0 };
+  // our own detectors (MediaPipe has no tongue and a weak cheek puff)
+  private probe = document.createElement('canvas');
+  private extra = { puff: 0, tongue: 0 }; // raw, before neutral and gain
+  private extra0 = { puff: 0, tongue: 0 };
+  private teaching: { key: 'puff' | 'tongue'; until: number; max: number; done: (gain: number) => void } | null = null;
   private rawGaze = { x: 0, y: 0 };
   private stream: MediaStream | null = null;
   private lastTime = -1;
@@ -103,7 +111,7 @@ export class FaceTracker {
   inputs: Record<string, number> = {};
   outputs = new Map<string, number>(); // param id -> value
   rows: MapRow[] = [];
-  settings: TrackSettings = { mirror: true, swapEyes: false, flipX: false, flipY: false, flipZ: false, linkEyes: true, focus: true, smooth: 0.45, lockGaze: true, eyeContact: 0.5 };
+  settings: TrackSettings = { mirror: true, swapEyes: false, flipX: false, flipY: false, flipZ: false, linkEyes: true, focus: true, smooth: 0.45, lockGaze: true, eyeContact: 0.5, puffGain: 8, tongueGain: 6 };
 
   constructor() {
     this.video = document.createElement('video');
@@ -160,6 +168,7 @@ export class FaceTracker {
 
   /** Look at the camera with a relaxed face, then call this. */
   calibrate() {
+    this.extra0 = { ...this.extra };
     this.neutral = { ...this.raw };
     this.gaze0 = { ...this.rawGaze };
     this.base = { ...this.lastRaw };
@@ -177,6 +186,7 @@ export class FaceTracker {
       const pts = res.faceLandmarks?.[0];
       this.faceFound = !!(bs && mat);
       this.drawOverlay(pts);
+      if (this.faceFound && pts) this.measureExtra(pts);
       if (this.faceFound) this.compute(bs, mat);
     }
     this.apply(model);
@@ -246,7 +256,8 @@ export class FaceTracker {
       MouthPuckerWiden: clamp((stretch + smile * 0.4) * 2 - ((b.mouthPucker ?? 0) * 2.2 + (b.mouthFunnel ?? 0) * 0.6), -1, 1),
       MouthPressLipOpen: clamp((upperUp + lowerDown) * 1.8 - press * 2.5 - (b.mouthRollLower ?? 0) - (b.mouthRollUpper ?? 0), -1, 1),
       MouthShrug: clamp(((b.mouthShrugUpper ?? 0) + (b.mouthShrugLower ?? 0)) * 1.6, 0, 1),
-      CheekPuff: clamp((b.cheekPuff ?? 0) * 5, 0, 1),
+      CheekPuff: clamp(Math.max((b.cheekPuff ?? 0) * 5, (this.extra.puff - this.extra0.puff) * s.puffGain) - jaw * 2, 0, 1),
+      TongueOut: clamp((this.extra.tongue - this.extra0.tongue) * s.tongueGain, 0, 1),
       BrowLeftY: clamp((b.browInnerUp ?? 0) * 0.6 + L('browOuterUp') - L('browDown'), -1, 1),
       BrowRightY: clamp((b.browInnerUp ?? 0) * 0.6 + R('browOuterUp') - R('browDown'), -1, 1),
       BrowInnerUp: b.browInnerUp ?? 0,
@@ -260,6 +271,57 @@ export class FaceTracker {
       const kk = name.startsWith('EyeOpen') ? k * 0.35 : k;
       this.inputs[name] = prev === undefined ? val : prev * kk + val * (1 - kk);
     }
+  }
+
+  /**
+   * Cheek puff: cheeks push the face outline out, so the face gets wider at cheek height
+   * compared with the distance between the eyes.
+   * Tongue out: the skin just under the lower lip turns tongue-pink.
+   */
+  private measureExtra(pts: { x: number; y: number }[]) {
+    const W = this.video.videoWidth, H = this.video.videoHeight;
+    const P = (i: number) => ({ x: pts[i].x * W, y: pts[i].y * H });
+    const d = (a: { x: number; y: number }, b: { x: number; y: number }) => Math.hypot(a.x - b.x, a.y - b.y);
+    const eyes = d(P(33), P(263));
+    if (eyes < 4) return;
+    const cheeks = (d(P(234), P(454)) + d(P(50), P(280)) * 0.6) / eyes;
+    this.extra.puff = this.extra.puff * 0.5 + cheeks * 0.5;
+
+    // patch between lower lip and chin
+    const lip = P(17), chin = P(152), mouthW = d(P(61), P(291));
+    const cx = lip.x + (chin.x - lip.x) * 0.28, cy = lip.y + (chin.y - lip.y) * 0.28;
+    const r = Math.max(4, mouthW * 0.22);
+    const c = this.probe;
+    c.width = 16; c.height = 16;
+    const ctx = c.getContext('2d', { willReadFrequently: true })!;
+    try {
+      ctx.drawImage(this.video, cx - r, cy - r, r * 2, r * 2, 0, 0, 16, 16);
+      const px = ctx.getImageData(0, 0, 16, 16).data;
+      let red = 0;
+      for (let i = 0; i < px.length; i += 4) red += (px[i] - px[i + 1]) / (px[i] + px[i + 1] + px[i + 2] + 1);
+      red /= px.length / 4;
+      this.extra.tongue = this.extra.tongue * 0.5 + red * 0.5;
+    } catch { /* video not ready */ }
+
+    const t = this.teaching;
+    if (t) {
+      const v = t.key === 'puff' ? this.extra.puff - this.extra0.puff : this.extra.tongue - this.extra0.tongue;
+      if (v > t.max) t.max = v;
+      if (performance.now() > t.until) {
+        this.teaching = null;
+        t.done(t.max > 0.003 ? 0.85 / t.max : 0);
+      }
+    }
+  }
+
+  /** Hold the pose for 2.5 s; the strongest reading becomes "fully on". */
+  teach(key: 'puff' | 'tongue'): Promise<number> {
+    return new Promise((res) => {
+      this.teaching = { key, until: performance.now() + 2500, max: 0, done: (gain) => {
+        if (gain > 0) { if (key === 'puff') this.settings.puffGain = gain; else this.settings.tongueGain = gain; }
+        res(gain);
+      } };
+    });
   }
 
   private apply(model: DeskModel) {

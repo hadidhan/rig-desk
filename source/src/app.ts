@@ -127,6 +127,7 @@ function fit() {
 
 // ---------- main loop ----------
 const tracker = new FaceTracker();
+Object.assign(tracker.settings, saved.get('track', {}));
 let last = performance.now(), fpsAcc = 0, fpsN = 0, fpsT = 0;
 let live: LiveRec | null = null;
 function loop(now: number) {
@@ -412,7 +413,12 @@ async function openEntries(entries: ZipEntry[], zipBlob: Blob | null, label?: st
     modelLabel = label || baseName(path).replace(/\.model3\.json$/i, '');
     dirty.physics = false; dirty.expressions.clear(); dirty.removed.clear();
     sourceBlob = zipBlob;
-    tracker.rows = saved.get<MapRow[] | null>(`map2:${modelLabel}`, null) || autoMapping(m);
+    {
+      // keep the user's mapping, and add rows for anything new the auto-mapper finds (e.g. tongue)
+      const auto = autoMapping(m);
+      const mine = saved.get<MapRow[] | null>(`map2:${modelLabel}`, null);
+      tracker.rows = mine ? [...mine, ...auto.filter((a) => !mine.some((r) => r.param === a.param))] : auto;
+    }
     fit();
     $('#empty').hidden = true;
     $('#modelName').textContent = modelLabel;
@@ -1075,6 +1081,18 @@ async function renderClip(kind: 'gif' | 'webp' | 'mp4', prog: HTMLElement, statu
 // ---- Track ----
 let trackTimer = 0;
 function saveMapping() { if (model) saved.set(`map2:${modelLabel}`, tracker.rows); }
+function teachBtn(key: 'puff' | 'tongue', label: string, hint: string) {
+  const b = h('button', { class: 'btn' }, label);
+  b.onclick = async () => {
+    if (!tracker.running || !tracker.faceFound) { toast('Start the camera and keep your face in view first'); return; }
+    b.disabled = true; b.textContent = hint; toast(hint);
+    const gain = await tracker.teach(key);
+    b.disabled = false; b.textContent = label;
+    saved.set('track', tracker.settings);
+    toast(gain > 0 ? 'Learned. Watch the meter: it should fill when you do it.' : 'Nothing changed on camera. Add light on your mouth/cheeks and try again, closer to the camera.', !(gain > 0));
+  };
+  return b;
+}
 function buildTrackTab() {
   const b = body('track');
   b.replaceChildren();
@@ -1089,11 +1107,11 @@ function buildTrackTab() {
     catch (e: any) { state.textContent = `Could not start: ${e.message || e}`; }
     btn.disabled = false;
   };
-  const chk = (label: string, key: keyof typeof s) => h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: !!s[key], onchange: (e: any) => { (s as any)[key] = e.target.checked; } }), label);
+  const chk = (label: string, key: keyof typeof s) => h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: !!s[key], onchange: (e: any) => { (s as any)[key] = e.target.checked; saved.set('track', s); } }), label);
   const meter = (label: string) => { const i = h('i'); return { el: h('div', { class: 'meter' }, h('span', null, label), h('div', { class: 'progress' }, i)), i }; };
-  const mEL = meter('Eye L'), mER = meter('Eye R'), mMo = meter('Mouth');
+  const mEL = meter('Eye L'), mER = meter('Eye R'), mMo = meter('Mouth'), mPuff = meter('Cheek puff'), mTon = meter('Tongue out');
   b.append(h('div', { class: 'row' }, dot, state), h('div', { style: 'margin:10px 0 6px' }, tracker.wrap),
-    h('div', { class: 'meters' }, mEL.el, mER.el, mMo.el),
+    h('div', { class: 'meters' }, mEL.el, mER.el, mMo.el, mPuff.el, mTon.el),
     h('div', { class: 'row wrap', style: 'margin-top:8px' }, btn,
       h('button', { class: 'btn', onclick: () => { tracker.calibrate(); toast('Neutral set: head, gaze and relaxed face. Blink a few times so the eyes learn your range.'); } }, 'Set neutral'),
       h('button', { class: 'btn', onclick: async (e: any) => {
@@ -1104,6 +1122,9 @@ function buildTrackTab() {
         e.target.disabled = false;
       } }, 'Reset tracker')),
     h('p', { class: 'note' }, 'Runs on this tablet; video is not uploaded. Yellow = eyes, green = mouth, red = pupils. Set neutral: look at the camera with a relaxed face and tap it. If the lines slide off your face, tap Reset tracker.'),
+    h('h2', null, 'Cheek puff and tongue'),
+    h('p', { class: 'note' }, 'The face tracker cannot see these well, so Rig Desk measures them itself. Teach it once: tap a button, then hold the pose for 2–3 seconds while looking at the camera.'),
+    h('div', { class: 'row wrap' }, teachBtn('puff', 'Teach cheek puff', 'Puff your cheeks and hold…'), teachBtn('tongue', 'Teach tongue out', 'Stick your tongue out and hold…')),
     h('h2', null, 'Eyes'),
     chk('Eyes always look at the camera (lock gaze)', 'lockGaze'),
     h('label', { class: 'field' }, 'Eye contact when the head turns (0 = eyes stay centred, 1 = eyes turn fully back to the camera)', h('input', { type: 'range', min: 0, max: 1, step: 0.05, value: s.eyeContact, oninput: (e: any) => (s.eyeContact = +e.target.value) })),
@@ -1145,6 +1166,7 @@ function buildTrackTab() {
     if (activeTab !== 'track') return;
     dot.className = 'dot' + (tracker.running ? (tracker.faceFound ? ' ok' : ' bad') : '');
     const inp = tracker.inputs;
+    mPuff.i.style.width = `${(inp.CheekPuff ?? 0) * 100}%`; mTon.i.style.width = `${(inp.TongueOut ?? 0) * 100}%`;
     mEL.i.style.width = `${(inp.EyeOpenLeft ?? 0) * 100}%`; mER.i.style.width = `${(inp.EyeOpenRight ?? 0) * 100}%`; mMo.i.style.width = `${(inp.MouthOpen ?? 0) * 100}%`;
     for (const { r, i, v } of bars) {
       const out = tracker.outputs.get(r.param);

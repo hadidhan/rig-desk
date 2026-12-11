@@ -1,0 +1,665 @@
+// Rig Desk — Animate: turn a layered illustration (PSD from Clip Studio) into a looping animation.
+import { readPsd, PsdNode } from './psd';
+import { AnimRenderer } from './render';
+import { BEHAVIORS, Behavior, BehaviorType, Layer, Mat, Project, TEMPLATES, applyTemplate, defaultBehavior, evaluate } from './rig';
+import { GifEncoder } from '../gif';
+import { WebPAnimator, canEncodeWebP } from '../webp';
+import { Mp4Writer, canEncodeMp4 } from '../mp4';
+import { readZip, writeZip } from '../zip';
+import { installTips } from '../ui';
+
+// ---------- helpers ----------
+type Kid = Node | string | null | false | undefined;
+function h<K extends keyof HTMLElementTagNameMap>(tag: K, attrs?: Record<string, any> | null, ...kids: Kid[]): HTMLElementTagNameMap[K] {
+  const el = document.createElement(tag);
+  if (attrs) for (const [k, v] of Object.entries(attrs)) {
+    if (v == null || v === false) continue;
+    if (k === 'class') el.className = v;
+    else if (k === 'style') el.setAttribute('style', v);
+    else if (k.startsWith('on')) (el as any)[k] = v;
+    else if (k in el) (el as any)[k] = v;
+    else el.setAttribute(k, String(v));
+  }
+  for (const c of kids) if (c !== null && c !== false && c !== undefined) el.append(c instanceof Node ? c : document.createTextNode(c));
+  return el;
+}
+const sleep = (ms = 0) => new Promise((r) => setTimeout(r, ms));
+let toastT = 0;
+function toast(msg: string, err = false) {
+  const t = document.getElementById('toast')!;
+  t.textContent = msg; t.className = 'show' + (err ? ' err' : '');
+  clearTimeout(toastT); toastT = window.setTimeout(() => (t.className = ''), err ? 5200 : 2600);
+}
+function modal(build: (close: () => void) => Node[]) {
+  const m = document.getElementById('modal')!, card = document.getElementById('modalCard')!;
+  const close = () => { m.hidden = true; card.replaceChildren(); };
+  card.replaceChildren(...build(close)); m.hidden = false;
+  m.onclick = (e) => { if (e.target === m) close(); };
+}
+function download(blob: Blob, name: string) {
+  const a = h('a', { href: URL.createObjectURL(blob), download: name });
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+}
+async function share(blob: Blob, name: string) {
+  const file = new File([blob], name, { type: blob.type });
+  if ((navigator as any).canShare?.({ files: [file] })) { try { await navigator.share({ files: [file], title: name }); } catch { /* cancelled */ } }
+  else download(blob, name);
+}
+const uid = () => Math.random().toString(36).slice(2, 9);
+const safeName = (s: string) => s.replace(/[^\w\- ]+/g, '').trim() || 'animation';
+
+// ---------- storage (IndexedDB: autosave + recent projects) ----------
+interface Saved { id: string; name: string; date: number; json: string; files: Record<string, Blob>; thumb?: Blob; }
+function idb(): Promise<IDBDatabase> {
+  return new Promise((res, rej) => { const r = indexedDB.open('rigdesk-anim', 1); r.onupgradeneeded = () => r.result.createObjectStore('projects', { keyPath: 'id' }); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+}
+async function dbDo<T>(mode: IDBTransactionMode, fn: (s: IDBObjectStore) => IDBRequest<T>): Promise<T> {
+  const db = await idb();
+  return new Promise<T>((res, rej) => { const t = db.transaction('projects', mode); const q = fn(t.objectStore('projects')); t.oncomplete = () => { res(q.result); db.close(); }; t.onerror = () => { rej(t.error); db.close(); }; });
+}
+
+// ---------- DOM ----------
+document.getElementById('app')?.remove();
+const root = h('div', { id: 'anim' });
+document.body.prepend(root);
+const canvas = h('canvas', { id: 'animGl' });
+const overlay = h('canvas', { id: 'animOverlay' });
+const stage = h('section', { id: 'stage', class: 'bg-checker' }, canvas, overlay);
+const empty = h('div', { id: 'empty' });
+stage.append(empty);
+const playBtn = h('button', { class: 'hbtn' }, 'Pause');
+const scrub = h('input', { type: 'range', min: 0, max: 1, step: 0.001, value: 0, class: 'scrub' });
+const timeLbl = h('span', { class: 'fps' });
+const fullBtn = h('button', { class: 'hbtn' }, 'Full view');
+const bgBtn = h('button', { class: 'hbtn' }, 'BG');
+stage.append(h('div', { class: 'hud' }, h('button', { class: 'hbtn', onclick: () => fit() }, 'Fit'), playBtn, scrub, timeLbl, bgBtn, fullBtn));
+const tabs = h('nav', { class: 'tabs' });
+const bodies: Record<string, HTMLElement> = {};
+const TABS: [string, string][] = [['layers', 'Layers'], ['motion', 'Motion'], ['template', 'Template'], ['export', 'Export'], ['project', 'Project']];
+for (const [id, label] of TABS) {
+  tabs.append(h('button', { 'data-tab': id, class: id === 'layers' ? 'on' : '', onclick: () => showTab(id) }, label));
+  bodies[id] = h('div', { class: 'tab-body', hidden: id !== 'layers' });
+}
+const panel = h('aside', { id: 'panel' }, tabs, ...Object.values(bodies));
+const nameLbl = h('div', { class: 'model-name' }, 'No illustration open');
+const header = h('header', { class: 'top' },
+  h('button', { class: 'btn', onclick: () => { location.hash = ''; location.reload(); } }, 'Home'),
+  h('div', { class: 'brand' }, h('img', { src: 'icon.svg', alt: '', width: 26, height: 26 }), h('span', null, 'Animate')),
+  nameLbl,
+  h('div', { class: 'top-actions' }, h('button', { class: 'btn primary', onclick: () => pickImport() }, 'Import'), h('button', { class: 'btn', onclick: () => showTab('export') }, 'Export')));
+root.append(header, h('main', null, stage, panel));
+installTips(root);
+let activeTab = 'layers';
+function showTab(id: string) {
+  activeTab = id;
+  tabs.querySelectorAll('button').forEach((b) => b.classList.toggle('on', (b as HTMLElement).dataset.tab === id));
+  for (const [k, el] of Object.entries(bodies)) el.hidden = k !== id;
+  render[id]?.();
+}
+
+const fileIn = h('input', { type: 'file', accept: '.psd,.png,.webp,.jpg,.jpeg,.zip,.rigdesk,image/png,image/vnd.adobe.photoshop', multiple: true, hidden: true });
+document.body.append(fileIn);
+function pickImport() { fileIn.click(); }
+fileIn.onchange = () => { const f = [...(fileIn.files || [])]; fileIn.value = ''; if (f.length) importFiles(f); };
+
+// ---------- state ----------
+let project: Project | null = null;
+let projectId = '';
+let blobs: Record<string, Blob> = {};
+let selected: string | null = null;
+let renderer: AnimRenderer;
+try { renderer = new AnimRenderer(canvas); } catch (e: any) { toast(e.message, true); throw e; }
+let playing = true, t = 0, last = performance.now();
+const pointer = { x: 0, y: 0 };
+const view = { z: 1, ox: 0, oy: 0, scale: 1 };
+const BGS = ['bg-checker', 'bg-white', 'bg-black', 'bg-green'];
+let bgI = 0;
+bgBtn.onclick = () => { stage.classList.remove(BGS[bgI]); bgI = (bgI + 1) % BGS.length; stage.classList.add(BGS[bgI]); };
+fullBtn.onclick = () => { const on = document.body.classList.toggle('full'); fullBtn.textContent = on ? 'Show menus' : 'Full view'; };
+playBtn.onclick = () => { playing = !playing; playBtn.textContent = playing ? 'Pause' : 'Play'; };
+scrub.oninput = () => { if (!project) return; playing = false; playBtn.textContent = 'Play'; t = +scrub.value * project.loop; };
+
+// ---------- import ----------
+async function importFiles(files: File[]) {
+  try {
+    const f0 = files[0];
+    if (files.length === 1 && /\.(zip|rigdesk)$/i.test(f0.name)) return await openProjectZip(f0);
+    if (files.length === 1 && /\.psd$/i.test(f0.name)) return await importPsd(f0);
+    if (files.every((f) => /\.(png|webp|jpe?g)$/i.test(f.name))) return await importImages(files);
+    toast('Import a PSD, one or more PNG layers, or a saved .rigdesk project', true);
+  } catch (e: any) { console.error(e); toast(e.message || String(e), true); }
+}
+
+async function imageDataToBlob(img: ImageData): Promise<Blob> {
+  const c = new OffscreenCanvas(img.width, img.height);
+  c.getContext('2d')!.putImageData(img, 0, 0);
+  return c.convertToBlob({ type: 'image/png' });
+}
+
+async function importPsd(file: File) {
+  toast('Reading PSD…');
+  const psd = readPsd(await file.arrayBuffer());
+  const layers: Layer[] = [];
+  const files: Record<string, Blob> = {};
+  const add = async (nodes: PsdNode[], parent: string | null) => {
+    // PSD lists top -> bottom; we store bottom -> top
+    for (const n of [...nodes].reverse()) {
+      const id = uid();
+      if (n.isGroup) {
+        const g: Layer = { id, name: n.name, parent, isGroup: true, x: 0, y: 0, w: 0, h: 0, opacity: n.opacity, visible: n.visible, clip: false, blend: 'normal', pivot: { x: 0, y: 0 }, depth: 0, behaviors: [] };
+        layers.push(g);
+        await add(n.children, id);
+        const kids = layers.filter((l) => isInside(layers, l, id) && !l.isGroup);
+        if (!kids.length) { layers.splice(layers.indexOf(g), 1); continue; }
+        const x0 = Math.min(...kids.map((k) => k.x)), y0 = Math.min(...kids.map((k) => k.y));
+        const x1 = Math.max(...kids.map((k) => k.x + k.w)), y1 = Math.max(...kids.map((k) => k.y + k.h));
+        Object.assign(g, { x: x0, y: y0, w: x1 - x0, h: y1 - y0, pivot: { x: (x0 + x1) / 2, y: y1 } });
+      } else {
+        if (!n.pixels || n.width <= 0 || n.height <= 0) continue;
+        files[id] = await imageDataToBlob(n.pixels);
+        layers.push({ id, name: n.name, parent, isGroup: false, x: n.left, y: n.top, w: n.width, h: n.height, opacity: n.opacity, visible: n.visible, clip: n.clip, blend: n.blend, pivot: { x: n.left + n.width / 2, y: n.top + n.height / 2 }, depth: 0, behaviors: [] });
+      }
+    }
+  };
+  await add(psd.root, null);
+  if (!layers.some((l) => !l.isGroup)) throw new Error('No visible pixels found in this PSD');
+  const p: Project = { version: 1, name: file.name.replace(/\.psd$/i, ''), width: psd.width, height: psd.height, loop: 2, blinks: [0.6], lookMode: 'wander', lookAmount: 1.2, template: 'idle', layers };
+  applyTemplate(p, psd.width <= 1200 && psd.width === psd.height ? 'bounce' : 'idle');
+  await loadProject(p, files, uid());
+  toast(`Imported ${layers.filter((l) => !l.isGroup).length} layers. Template "${TEMPLATES.find((x) => x.id === p.template)?.label}" applied.`);
+}
+function isInside(layers: Layer[], l: Layer, groupId: string): boolean {
+  let q: Layer | undefined = l;
+  while (q && q.parent) { if (q.parent === groupId) return true; q = layers.find((x) => x.id === q!.parent); }
+  return false;
+}
+
+async function importImages(files: File[]) {
+  const layers: Layer[] = [];
+  const out: Record<string, Blob> = {};
+  let W = 0, H = 0;
+  const sorted = [...files].sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+  for (const f of sorted) {
+    const bmp = await createImageBitmap(f);
+    W = Math.max(W, bmp.width); H = Math.max(H, bmp.height);
+    // trim empty edges so the layer is a tight rectangle
+    const c = new OffscreenCanvas(bmp.width, bmp.height);
+    const ctx = c.getContext('2d')!;
+    ctx.drawImage(bmp, 0, 0);
+    const d = ctx.getImageData(0, 0, bmp.width, bmp.height).data;
+    let x0 = bmp.width, y0 = bmp.height, x1 = -1, y1 = -1;
+    for (let y = 0; y < bmp.height; y++) for (let x = 0; x < bmp.width; x++) if (d[(y * bmp.width + x) * 4 + 3] > 2) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+    if (x1 < 0) continue;
+    const w = x1 - x0 + 1, hh = y1 - y0 + 1;
+    const cc = new OffscreenCanvas(w, hh);
+    cc.getContext('2d')!.drawImage(bmp, x0, y0, w, hh, 0, 0, w, hh);
+    const id = uid();
+    out[id] = await cc.convertToBlob({ type: 'image/png' });
+    layers.push({ id, name: f.name.replace(/\.\w+$/, ''), parent: null, isGroup: false, x: x0, y: y0, w, h: hh, opacity: 1, visible: true, clip: false, blend: 'normal', pivot: { x: x0 + w / 2, y: y0 + hh / 2 }, depth: 0, behaviors: [] });
+  }
+  if (!layers.length) throw new Error('These images are empty');
+  const p: Project = { version: 1, name: sorted[0].name.replace(/\.\w+$/, ''), width: W, height: H, loop: 2, blinks: [0.6], lookMode: 'none', lookAmount: 1.2, template: 'bounce', layers };
+  applyTemplate(p, 'bounce');
+  await loadProject(p, out, uid());
+  toast(layers.length === 1 ? 'One picture: it can bounce, wobble, float or spin. For hair and blinking, import a layered PSD.' : `Imported ${layers.length} layers`);
+}
+
+async function loadProject(p: Project, files: Record<string, Blob>, id: string) {
+  renderer.clear();
+  for (const l of p.layers) if (!l.isGroup && files[l.id]) await renderer.setImage(l.id, files[l.id]);
+  project = p; blobs = files; projectId = id; selected = null; t = 0;
+  nameLbl.textContent = p.name;
+  empty.hidden = true;
+  fit();
+  renderAll();
+  autosave();
+}
+
+// ---------- save / open ----------
+async function projectZip(): Promise<Blob> {
+  const p = project!;
+  const enc = new TextEncoder();
+  const entries = [{ path: 'project.json', data: enc.encode(JSON.stringify(p, null, 1)) }];
+  for (const l of p.layers) if (blobs[l.id]) entries.push({ path: `layers/${l.id}.png`, data: new Uint8Array(await blobs[l.id].arrayBuffer()) });
+  return writeZip(entries);
+}
+async function openProjectZip(file: Blob) {
+  const entries = await readZip(await file.arrayBuffer());
+  const pj = entries.find((e) => e.path.endsWith('project.json'));
+  if (!pj) throw new Error('Not a Rig Desk animation project');
+  const p = JSON.parse(new TextDecoder().decode(pj.data)) as Project;
+  const files: Record<string, Blob> = {};
+  for (const e of entries) { const m = e.path.match(/layers\/(.+)\.png$/); if (m) files[m[1]] = new Blob([e.data as BlobPart], { type: 'image/png' }); }
+  await loadProject(p, files, uid());
+  toast(`Opened ${p.name}`);
+}
+let saveT = 0;
+function autosave() {
+  clearTimeout(saveT);
+  saveT = window.setTimeout(async () => {
+    if (!project) return;
+    try {
+      const rec: Saved = { id: projectId, name: project.name, date: Date.now(), json: JSON.stringify(project), files: blobs, thumb: await thumb() };
+      await dbDo('readwrite', (s) => s.put(rec));
+      const all = (await dbDo('readonly', (s) => s.getAll())) as Saved[];
+      for (const old of all.sort((a, b) => b.date - a.date).slice(12)) await dbDo('readwrite', (s) => s.delete(old.id));
+    } catch { /* storage off */ }
+  }, 1500);
+}
+async function thumb(): Promise<Blob | undefined> {
+  try { const c = new OffscreenCanvas(160, 160); const ctx = c.getContext('2d')!; const k = Math.min(160 / canvas.width, 160 / canvas.height); ctx.drawImage(canvas, 0, 0, canvas.width * k, canvas.height * k); return await c.convertToBlob({ type: 'image/png' }); } catch { return undefined; }
+}
+async function showStart() {
+  empty.hidden = false;
+  let items: Saved[] = [];
+  try { items = ((await dbDo('readonly', (s) => s.getAll())) as Saved[]).sort((a, b) => b.date - a.date); } catch { /* none */ }
+  const list = h('div', { class: 'recent-grid' });
+  for (const it of items) {
+    const img = it.thumb ? h('img', { src: URL.createObjectURL(it.thumb), alt: '' }) : h('div', { class: 'thumb-empty' });
+    list.append(h('button', { class: 'recent-card', onclick: async () => { await loadProject(JSON.parse(it.json), it.files, it.id); } }, img, h('span', null, it.name),
+      h('small', null, new Date(it.date).toLocaleDateString())));
+  }
+  empty.replaceChildren(h('div', { class: 'empty-card' },
+    h('h1', null, 'Animate your illustration'),
+    h('p', null, 'Import a layered PSD from Clip Studio (or PNG layers). Rig Desk reads the layer names, adds breathing, hair sway, blinking and more, then you fine-tune and export a looping GIF, WebP or MP4.'),
+    h('div', { class: 'row wrap' }, h('button', { class: 'btn primary', onclick: pickImport }, 'Import PSD or PNG'), h('button', { class: 'btn', onclick: () => showNaming() }, 'Layer naming guide')),
+    items.length ? h('h2', null, 'Recent') : null, items.length ? list : null));
+}
+function showNaming() {
+  const rows: [string, string][] = [
+    ['hair, rambut, ponytail, braid', 'Bends from the top like a strand'],
+    ['front hair / bangs / poni', 'Bends softly, moves most when looking around'],
+    ['back hair', 'Bends, moves opposite when looking around'],
+    ['ahoge', 'Bouncy bend from the bottom'],
+    ['ear, tail, ribbon, skirt, scarf, earring', 'Sway or bend from where they attach'],
+    ['eye (group with white, iris, lashes)', 'Blinks as a whole'],
+    ['eye closed / blink', 'Shown only while blinking (open eyes hide)'],
+    ['iris, pupil, highlight', 'Follows the look direction'],
+    ['head', 'Small tilt from the neck'],
+    ['body, torso, shirt', 'Breathes'],
+    ['mouth (group of mouth shapes)', 'Talk template cycles them'],
+    ['background, bg', 'Stays still'],
+  ];
+  modal((close) => [h('h3', null, 'Layer names the templates understand'),
+    h('p', { class: 'muted' }, 'English or Indonesian, upper or lower case, anywhere in the name. Groups count too: a layer inside a "hair" group is treated as hair.'),
+    h('table', { class: 'pt' }, ...rows.map(([a, b]) => h('tr', null, h('td', null, h('strong', null, a)), h('td', null, b)))),
+    h('div', { class: 'row', style: 'margin-top:12px' }, h('button', { class: 'btn primary', onclick: close }, 'Close'))]);
+}
+
+// ---------- view & drawing ----------
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = Math.round(stage.clientWidth * dpr), hh = Math.round(stage.clientHeight * dpr);
+  for (const c of [canvas, overlay]) if (c.width !== w || c.height !== hh) { c.width = w; c.height = hh; }
+}
+new ResizeObserver(() => { const keep = !!project; resize(); if (keep && view.scale === 1) fit(); }).observe(stage);
+function fit() {
+  if (!project) return;
+  const W = stage.clientWidth, H = stage.clientHeight;
+  view.z = 1;
+  view.scale = Math.min(W / project.width, H / project.height) * 0.9;
+  view.ox = (W - project.width * view.scale) / 2;
+  view.oy = (H - project.height * view.scale) / 2;
+}
+const toScreen = (x: number, y: number) => ({ x: x * view.scale + view.ox, y: y * view.scale + view.oy });
+const toCanvas = (sx: number, sy: number) => ({ x: (sx - view.ox) / view.scale, y: (sy - view.oy) / view.scale });
+function apply(m: Mat, x: number, y: number) { return { x: m[0] * x + m[2] * y + m[4], y: m[1] * x + m[3] * y + m[5] }; }
+function inv(m: Mat): Mat { const d = m[0] * m[3] - m[1] * m[2] || 1; return [m[3] / d, -m[1] / d, -m[2] / d, m[0] / d, (m[2] * m[5] - m[3] * m[4]) / d, (m[1] * m[4] - m[0] * m[5]) / d]; }
+
+let pose: ReturnType<typeof evaluate> | null = null;
+function frame(now: number) {
+  requestAnimationFrame(frame);
+  const dt = Math.min(0.1, (now - last) / 1000); last = now;
+  if (!project || exporting) return;
+  if (playing && !draggingPivot) t = (t + dt) % project.loop;
+  scrub.value = String(t / project.loop);
+  timeLbl.textContent = `${t.toFixed(2)} / ${project.loop.toFixed(1)} s`;
+  pose = evaluate(project, t, pointer);
+  const W = stage.clientWidth, H = stage.clientHeight;
+  renderer.draw(project, pose, { sx: (2 * view.scale) / W, sy: (-2 * view.scale) / H, ox: (2 * view.ox) / W - 1, oy: 1 - (2 * view.oy) / H });
+  drawOverlay();
+}
+requestAnimationFrame(frame);
+
+function drawOverlay() {
+  const ctx = overlay.getContext('2d')!;
+  const dpr = overlay.width / Math.max(1, stage.clientWidth);
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, overlay.width, overlay.height);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  if (!project || !pose) return;
+  // canvas edge
+  const a = toScreen(0, 0), b = toScreen(project.width, project.height);
+  ctx.strokeStyle = 'rgba(255,255,255,.18)'; ctx.lineWidth = 1; ctx.setLineDash([4, 4]); ctx.strokeRect(a.x, a.y, b.x - a.x, b.y - a.y); ctx.setLineDash([]);
+  const l = project.layers.find((x) => x.id === selected);
+  if (!l) return;
+  const m = pose.world.get(l.id)!;
+  const pts = [apply(m, l.x, l.y), apply(m, l.x + l.w, l.y), apply(m, l.x + l.w, l.y + l.h), apply(m, l.x, l.y + l.h)].map((q) => toScreen(q.x, q.y));
+  ctx.strokeStyle = '#f4d23c'; ctx.lineWidth = 1.5; ctx.beginPath(); pts.forEach((q, i) => (i ? ctx.lineTo(q.x, q.y) : ctx.moveTo(q.x, q.y))); ctx.closePath(); ctx.stroke();
+  const pv = toScreen(...Object.values(pivotWorld(l)) as [number, number]);
+  ctx.fillStyle = '#f4d23c'; ctx.strokeStyle = '#1b1a12'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(pv.x, pv.y, 9, 0, 7); ctx.fill(); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(pv.x - 15, pv.y); ctx.lineTo(pv.x + 15, pv.y); ctx.moveTo(pv.x, pv.y - 15); ctx.lineTo(pv.x, pv.y + 15); ctx.strokeStyle = '#f4d23c'; ctx.lineWidth = 1.5; ctx.stroke();
+}
+function parentWorld(l: Layer): Mat { return (l.parent && pose?.world.get(l.parent)) || [1, 0, 0, 1, 0, 0]; }
+function pivotWorld(l: Layer) { return apply(parentWorld(l), l.pivot.x, l.pivot.y); }
+
+// ---------- pointer: pivot drag, look, pan, pinch ----------
+const pts = new Map<number, { x: number; y: number }>();
+let pinch: { d: number; cx: number; cy: number } | null = null;
+let draggingPivot = false, lastTap = 0, wasPinch = false;
+const loc = (e: PointerEvent) => { const r = stage.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
+stage.addEventListener('pointerdown', (e) => {
+  if ((e.target as HTMLElement).closest('.hud, #empty')) return;
+  stage.setPointerCapture(e.pointerId);
+  const p = loc(e);
+  pts.set(e.pointerId, p);
+  if (pts.size === 1 && project) {
+    const l = project.layers.find((x) => x.id === selected);
+    if (l && e.button === 0) {
+      const pv = toScreen(...Object.values(pivotWorld(l)) as [number, number]);
+      if (Math.hypot(pv.x - p.x, pv.y - p.y) < 28) { draggingPivot = true; return; }
+    }
+    const now = performance.now();
+    if (now - lastTap < 300) { fit(); lastTap = 0; } else lastTap = now;
+    setPointer(p);
+  }
+  if (pts.size === 2) { const [a, b] = [...pts.values()]; pinch = { d: Math.hypot(a.x - b.x, a.y - b.y), cx: (a.x + b.x) / 2, cy: (a.y + b.y) / 2 }; wasPinch = true; draggingPivot = false; }
+});
+stage.addEventListener('pointermove', (e) => {
+  if (!pts.has(e.pointerId)) return;
+  const prev = pts.get(e.pointerId)!, p = loc(e);
+  pts.set(e.pointerId, p);
+  if (Math.hypot(p.x - prev.x, p.y - prev.y) > 3) lastTap = 0;
+  if (pts.size === 2 && pinch) {
+    const [a, b] = [...pts.values()];
+    const n = { d: Math.hypot(a.x - b.x, a.y - b.y), cx: (a.x + b.x) / 2, cy: (a.y + b.y) / 2 };
+    zoomAt(n.cx, n.cy, n.d / Math.max(1, pinch.d));
+    view.ox += n.cx - pinch.cx; view.oy += n.cy - pinch.cy; pinch = n;
+  } else if (pts.size === 1) {
+    if (draggingPivot && project) {
+      const l = project.layers.find((x) => x.id === selected)!;
+      const c = toCanvas(p.x, p.y);
+      const q = apply(inv(parentWorld(l)), c.x, c.y);
+      l.pivot = { x: Math.round(q.x), y: Math.round(q.y) };
+      if (activeTab === 'motion') syncPivotInputs();
+    } else if (e.pointerType === 'mouse' && e.buttons & 6) { view.ox += p.x - prev.x; view.oy += p.y - prev.y; }
+    else if (!wasPinch) setPointer(p);
+  }
+});
+const up = (e: PointerEvent) => {
+  pts.delete(e.pointerId);
+  if (pts.size < 2) pinch = null;
+  if (!pts.size) { if (draggingPivot) autosave(); draggingPivot = false; wasPinch = false; pointer.x = 0; pointer.y = 0; }
+};
+stage.addEventListener('pointerup', up); stage.addEventListener('pointercancel', up);
+stage.addEventListener('contextmenu', (e) => e.preventDefault());
+stage.addEventListener('wheel', (e) => { e.preventDefault(); const r = stage.getBoundingClientRect(); zoomAt(e.clientX - r.left, e.clientY - r.top, Math.exp(-e.deltaY * 0.0015)); }, { passive: false });
+function zoomAt(sx: number, sy: number, k: number) {
+  const ns = Math.min(40, Math.max(0.02, view.scale * k));
+  view.ox = sx - ((sx - view.ox) * ns) / view.scale; view.oy = sy - ((sy - view.oy) * ns) / view.scale; view.scale = ns;
+}
+function setPointer(p: { x: number; y: number }) {
+  if (!project) return;
+  const c = toScreen(project.width / 2, project.height / 2);
+  pointer.x = Math.max(-1, Math.min(1, (p.x - c.x) / (stage.clientWidth / 2)));
+  pointer.y = Math.max(-1, Math.min(1, -(p.y - c.y) / (stage.clientHeight / 2)));
+}
+
+// drag & drop files
+window.addEventListener('dragover', (e) => e.preventDefault());
+window.addEventListener('drop', (e) => { e.preventDefault(); const f = [...(e.dataTransfer?.files || [])]; if (f.length) importFiles(f); });
+
+// ---------- panels ----------
+const render: Record<string, () => void> = {
+  layers: renderLayers, motion: renderMotion, template: renderTemplate, export: renderExport, project: renderProject,
+};
+function renderAll() { for (const k of Object.keys(render)) render[k](); }
+function changed() { autosave(); }
+
+function depthOf(l: Layer) { let d = 0, q = l; while (q.parent) { d++; q = project!.layers.find((x) => x.id === q.parent)!; if (!q) break; } return d; }
+function renderLayers() {
+  const b = bodies.layers; b.replaceChildren();
+  if (!project) { b.append(h('p', { class: 'status' }, 'Import an illustration to see its layers.')); return; }
+  b.append(h('p', { class: 'note' }, 'Tap a layer to select it, then open Motion to change how it moves. Drag the yellow dot on the stage to move its pivot (the point it bends or turns around).'));
+  // show top -> bottom like Clip Studio, children under their group
+  const ordered: Layer[] = [];
+  const walk = (parent: string | null) => { for (const l of [...project!.layers].reverse().filter((x) => x.parent === parent)) { ordered.push(l); if (l.isGroup) walk(l.id); } };
+  walk(null);
+  for (const l of ordered) {
+    const eye = h('button', { class: 'pin', title: 'Show / hide' }, l.visible ? 'On' : 'Off');
+    eye.onclick = (e) => { e.stopPropagation(); l.visible = !l.visible; eye.textContent = l.visible ? 'On' : 'Off'; changed(); };
+    const tags = l.behaviors.map((x) => BEHAVIORS.find((d) => d.type === x.type)?.label.split(' ')[0]).join(' · ');
+    b.append(h('div', { class: 'list-item layer-row' + (selected === l.id ? ' on' : ''), style: `padding-left:${8 + depthOf(l) * 16}px`, onclick: () => { selected = l.id; renderLayers(); renderMotion(); } },
+      h('span', { class: 't' }, (l.isGroup ? '▾ ' : '') + l.name, l.clip ? h('small', { class: 'muted' }, ' (clipped)') : null),
+      tags ? h('small', { class: 'tag' }, tags) : null, eye));
+  }
+  b.append(h('div', { class: 'row wrap', style: 'margin-top:10px' }, h('button', { class: 'btn small', onclick: () => { if (selected) showTab('motion'); else toast('Select a layer first'); } }, 'Edit motion of selected')));
+}
+
+let syncPivotInputs = () => {};
+function slider(label: string, min: number, max: number, step: number, get: () => number, set: (v: number) => void, unit = '') {
+  const val = h('span', { class: 'val' }, `${+get().toFixed(3)}${unit}`);
+  const r = h('input', { type: 'range', min, max, step, value: get(), oninput: () => { set(+r.value); val.textContent = `${+(+r.value).toFixed(3)}${unit}`; changed(); } });
+  return h('label', { class: 'field slider-field' }, h('span', { class: 'row' }, h('span', { class: 'grow' }, label), val), r);
+}
+function renderMotion() {
+  const b = bodies.motion; b.replaceChildren();
+  const l = project?.layers.find((x) => x.id === selected);
+  if (!project || !l) { b.append(h('p', { class: 'status' }, 'Select a layer in Layers (or tap its name below the stage) to edit its motion.')); return; }
+  b.append(h('h2', null, l.name), h('p', { class: 'note' }, 'The pivot is where the layer is attached: the root of a hair strand, the neck of a head, the bottom of a bouncing character. Drag the yellow dot on the stage, or use the buttons.'));
+  const px = h('input', { type: 'number', value: Math.round(l.pivot.x), oninput: () => { l.pivot.x = +px.value; changed(); } });
+  const py = h('input', { type: 'number', value: Math.round(l.pivot.y), oninput: () => { l.pivot.y = +py.value; changed(); } });
+  syncPivotInputs = () => { px.value = String(Math.round(l.pivot.x)); py.value = String(Math.round(l.pivot.y)); };
+  const setPv = (fx: number, fy: number) => { l.pivot = { x: Math.round(l.x + l.w * fx), y: Math.round(l.y + l.h * fy) }; syncPivotInputs(); changed(); };
+  b.append(h('div', { class: 'grid2' }, h('label', { class: 'field' }, 'Pivot X', px), h('label', { class: 'field' }, 'Pivot Y', py)),
+    h('div', { class: 'chips', style: 'margin-top:6px' },
+      h('button', { class: 'chip', onclick: () => setPv(0.5, 0.02) }, 'Top'), h('button', { class: 'chip', onclick: () => setPv(0.5, 0.5) }, 'Center'),
+      h('button', { class: 'chip', onclick: () => setPv(0.5, 0.98) }, 'Bottom'), h('button', { class: 'chip', onclick: () => setPv(0.02, 0.5) }, 'Left'), h('button', { class: 'chip', onclick: () => setPv(0.98, 0.5) }, 'Right')),
+    slider('Depth (for looking around)', -1, 1, 0.05, () => l.depth, (v) => (l.depth = v)),
+    slider('Opacity', 0, 1, 0.01, () => l.opacity, (v) => (l.opacity = v)));
+
+  b.append(h('h2', null, 'Motions on this layer'));
+  if (!l.behaviors.length) b.append(h('p', { class: 'status' }, 'No motion yet. Add one below.'));
+  l.behaviors.forEach((bh, i) => b.append(behaviorCard(l, bh, i)));
+  const sel = h('select', null, h('option', { value: '' }, 'Add a motion…'), ...BEHAVIORS.map((d) => h('option', { value: d.type }, d.label)));
+  sel.onchange = () => { if (!sel.value) return; l.behaviors.push(defaultBehavior(sel.value as BehaviorType)); changed(); renderMotion(); renderLayers(); };
+  b.append(sel);
+}
+function behaviorCard(l: Layer, bh: Behavior, i: number) {
+  const d = BEHAVIORS.find((x) => x.type === bh.type)!;
+  const card = h('div', { class: 'maprow' });
+  card.append(h('div', { class: 'row' }, h('strong', { class: 'grow' }, d.label), h('button', { class: 'btn small danger', onclick: () => { l.behaviors.splice(i, 1); changed(); renderMotion(); renderLayers(); } }, 'Remove')),
+    h('p', { class: 'note' }, d.help));
+  if (bh.type === 'blink') {
+    const r = h('select', { onchange: (e: any) => { bh.role = e.target.value; changed(); } },
+      ...[['squash', 'Squash this layer shut'], ['open', 'Open eye: hide while blinking'], ['closed', 'Closed eye: show only while blinking']].map(([v, t]) => h('option', { value: v, selected: bh.role === v }, t)));
+    card.append(r);
+    return card;
+  }
+  card.append(slider(bh.type === 'talk' ? 'Frames per second' : `Amount (${d.unit})`, d.amp[0], d.amp[1], d.amp[2], () => bh.amp, (v) => (bh.amp = v)));
+  if (bh.type !== 'talk' && bh.type !== 'look') {
+    card.append(slider('Repeats per loop', bh.type === 'spin' ? 0 : 1, 8, 1, () => bh.cycles, (v) => (bh.cycles = v)),
+      slider('Timing offset', 0, 1, 0.01, () => bh.phase, (v) => (bh.phase = v)));
+  }
+  if (bh.type === 'bend') card.append(slider('Wave from root to tip', 0, 1, 0.01, () => bh.lag ?? 0.35, (v) => (bh.lag = v)));
+  if (bh.type === 'bounce') card.append(slider('Squash & stretch', 0, 1, 0.01, () => bh.squash ?? 0.5, (v) => (bh.squash = v)));
+  return card;
+}
+
+function renderTemplate() {
+  const b = bodies.template; b.replaceChildren();
+  if (!project) { b.append(h('p', { class: 'status' }, 'Import an illustration first.')); return; }
+  const p = project;
+  b.append(h('h2', null, 'Start from a template'), h('p', { class: 'note' }, 'A template reads your layer names and gives each part a motion. It replaces the current motions; you can fine-tune afterwards in Motion.'));
+  const grid = h('div', { class: 'tpl-grid' });
+  for (const tp of TEMPLATES) grid.append(h('button', { class: 'tpl' + (p.template === tp.id ? ' on' : ''), onclick: () => { applyTemplate(p, tp.id); changed(); renderAll(); toast(`Template: ${tp.label}`); } }, h('strong', null, tp.label), h('small', null, tp.help)));
+  b.append(grid, h('div', { class: 'row', style: 'margin-top:8px' }, h('button', { class: 'btn small', onclick: showNaming }, 'Layer naming guide')));
+  b.append(h('h2', null, 'Loop'), slider('Loop length', 0.5, 10, 0.1, () => p.loop, (v) => { p.loop = v; t = t % v; }, ' s'),
+    h('p', { class: 'note' }, 'Every motion repeats a whole number of times inside the loop, so the exported GIF loops without a jump. Emotes: 1–2 s. Illustrations: 3–6 s.'),
+    slider('Blinks per loop', 0, 4, 1, () => p.blinks.length, (v) => { p.blinks = Array.from({ length: v }, (_, i) => (0.6 + i * (1 / Math.max(1, v)) + (i % 2) * 0.07) % 1); }));
+  const look = h('div', { class: 'chips' });
+  for (const [id, label] of [['none', 'Still'], ['wander', 'Look around'], ['pointer', 'Follow my finger']] as const) {
+    look.append(h('button', { class: 'chip' + (p.lookMode === id ? ' on' : ''), onclick: () => { p.lookMode = id; changed(); renderTemplate(); } }, label));
+  }
+  b.append(h('h2', null, 'Looking'), look, slider('Look distance', 0, 5, 0.1, () => p.lookAmount, (v) => (p.lookAmount = v), '%'),
+    h('p', { class: 'note' }, 'Layers with depth move when the character looks around: front parts more, back hair the other way. That gives a soft 3D head turn. Set depth per layer in Motion.'));
+}
+
+function renderProject() {
+  const b = bodies.project; b.replaceChildren();
+  if (!project) { b.append(h('p', { class: 'status' }, 'Import an illustration first.')); return; }
+  const p = project;
+  const name = h('input', { type: 'text', value: p.name, oninput: () => { p.name = name.value; nameLbl.textContent = p.name; changed(); } });
+  b.append(h('h2', null, 'Project'), h('label', { class: 'field' }, 'Name', name),
+    h('div', { class: 'status' }, `${p.width} × ${p.height} px · ${p.layers.filter((l) => !l.isGroup).length} layers`),
+    h('p', { class: 'note' }, 'Projects save themselves on this device. Download a .rigdesk file to keep a copy or open it on another device.'),
+    h('div', { class: 'row wrap' },
+      h('button', { class: 'btn primary', onclick: async () => download(await projectZip(), `${safeName(p.name)}.rigdesk.zip`) }, 'Download project'),
+      h('button', { class: 'btn', onclick: async () => share(await projectZip(), `${safeName(p.name)}.rigdesk.zip`) }, 'Share'),
+      h('button', { class: 'btn', onclick: pickImport }, 'Import another'),
+      h('button', { class: 'btn danger', onclick: async () => { try { await dbDo('readwrite', (s) => s.delete(projectId)); } catch { /* */ } project = null; renderer.clear(); renderAll(); nameLbl.textContent = 'No illustration open'; showStart(); } }, 'Close & remove from device')));
+}
+
+// ---------- export ----------
+const ex = { preset: 'emote', size: 512, fps: 24, bg: 'transparent', color: '#ffffff', repeats: 1, dither: true };
+let exporting = false;
+function renderExport() {
+  const b = bodies.export; b.replaceChildren();
+  if (!project) { b.append(h('p', { class: 'status' }, 'Import an illustration first.')); return; }
+  const p = project;
+  const chips = (opts: [string, string][], key: 'preset' | 'bg', after?: () => void) => {
+    const w = h('div', { class: 'chips' });
+    for (const [label, v] of opts) w.append(h('button', { class: 'chip' + ((ex as any)[key] === v ? ' on' : ''), onclick: () => { (ex as any)[key] = v; renderExport(); after?.(); } }, label));
+    return w;
+  };
+  b.append(h('h2', null, 'What to make'), chips([['Emote pack (GIF 112 · 56 · 28)', 'emote'], ['GIF', 'gif'], ['WebP', 'webp'], ['MP4', 'mp4']], 'preset'));
+  if (ex.preset === 'emote') b.append(h('p', { class: 'note' }, 'Makes the three Twitch emote sizes from one render (drawn large, then scaled down sharply), plus a ZIP with all of them.'));
+  if (ex.preset !== 'emote') {
+    b.append(h('div', { class: 'grid2', style: 'margin-top:8px' },
+      h('label', { class: 'field' }, 'Long edge', h('select', { onchange: (e: any) => (ex.size = +e.target.value) }, ...[112, 256, 360, 512, 720, 1000, 1080, 1440].map((v) => h('option', { value: v, selected: ex.size === v }, `${v} px`)))),
+      h('label', { class: 'field' }, 'Frame rate', h('select', { onchange: (e: any) => (ex.fps = +e.target.value) }, ...[12, 15, 20, 24, 30, 50, 60].map((v) => h('option', { value: v, selected: ex.fps === v }, `${v} fps`))))));
+  } else {
+    b.append(h('label', { class: 'field', style: 'margin-top:8px' }, 'Frame rate', h('select', { onchange: (e: any) => (ex.fps = +e.target.value) }, ...[12, 15, 20, 24, 30, 50].map((v) => h('option', { value: v, selected: ex.fps === v }, `${v} fps`)))));
+  }
+  const color = h('input', { type: 'color', value: ex.color, oninput: (e: any) => (ex.color = e.target.value) });
+  b.append(h('h2', null, 'Background'), h('div', { class: 'row wrap' }, chips([['Transparent', 'transparent'], ['Colour', 'color']], 'bg'), color),
+    h('p', { class: 'note' }, 'MP4 has no transparency and always uses the colour.'),
+    slider('Repeat the loop', 1, 4, 1, () => ex.repeats, (v) => (ex.repeats = v), '×'),
+    h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: ex.dither, onchange: (e: any) => (ex.dither = e.target.checked) }), 'GIF: light dithering'));
+  const prog = h('div', { class: 'progress' }, h('i'));
+  const status = h('div', { class: 'status' });
+  const result = h('div', { class: 'result' });
+  const go = h('button', { class: 'btn primary', disabled: ex.preset === 'webp' && !canEncodeWebP() }, ex.preset === 'emote' ? 'Make emotes' : `Render ${ex.preset.toUpperCase()}`);
+  go.onclick = () => runExport(prog, status, result);
+  b.append(h('div', { style: 'margin-top:12px' }, go), h('div', { style: 'margin-top:10px' }, prog), status, result,
+    h('div', { class: 'status' }, `${p.width} × ${p.height} px canvas · ${(p.loop * ex.repeats).toFixed(1)} s`));
+}
+
+async function renderFrames(outW: number, outH: number, fps: number, onFrame: (c: HTMLCanvasElement, i: number, n: number) => Promise<void>) {
+  const p = project!;
+  const dur = p.loop * ex.repeats;
+  const n = Math.max(1, Math.round(dur * fps));
+  // draw large, then scale down in halves for crisp small emotes
+  const big = Math.min(2048, Math.max(outW, outH) * (Math.max(outW, outH) <= 256 ? 4 : 1.5));
+  const k = big / Math.max(p.width, p.height);
+  const rc = h('canvas', { width: Math.round(p.width * k), height: Math.round(p.height * k) });
+  const r = new AnimRenderer(rc);
+  for (const l of p.layers) if (!l.isGroup && blobs[l.id]) await r.setImage(l.id, blobs[l.id]);
+  const out = h('canvas', { width: outW, height: outH });
+  const octx = out.getContext('2d', { willReadFrequently: true })!;
+  const step = h('canvas');
+  try {
+    for (let i = 0; i < n; i++) {
+      const tt = (i / fps) % p.loop;
+      const ps = evaluate(p, tt, { x: 0, y: 0 });
+      r.draw(p, ps, { sx: 2 / p.width, sy: -2 / p.height, ox: -1, oy: 1 });
+      // halve until close, then final scale (keeps small sizes sharp)
+      let src: CanvasImageSource = rc, sw = rc.width, sh = rc.height;
+      while (sw / 2 >= outW * 1.4) {
+        step.width = Math.round(sw / 2); step.height = Math.round(sh / 2);
+        const sc = step.getContext('2d')!; sc.clearRect(0, 0, step.width, step.height); sc.imageSmoothingQuality = 'high';
+        sc.drawImage(src, 0, 0, step.width, step.height);
+        const copy = h('canvas', { width: step.width, height: step.height }); copy.getContext('2d')!.drawImage(step, 0, 0);
+        src = copy; sw = copy.width; sh = copy.height;
+      }
+      octx.clearRect(0, 0, outW, outH);
+      if (ex.bg === 'color' || ex.preset === 'mp4') { octx.fillStyle = ex.color; octx.fillRect(0, 0, outW, outH); }
+      octx.imageSmoothingQuality = 'high';
+      octx.drawImage(src, 0, 0, outW, outH);
+      await onFrame(out, i, n);
+    }
+  } finally { r.clear(); }
+  return n;
+}
+
+async function encodeGif(size: number, fps: number, onProg: (f: number) => void): Promise<Blob> {
+  const p = project!;
+  const k = size / Math.max(p.width, p.height);
+  const w = Math.max(1, Math.round(p.width * k)), hh = Math.max(1, Math.round(p.height * k));
+  const frames: Uint8ClampedArray[] = [];
+  await renderFrames(w, hh, fps, async (c, i, n) => { frames.push(c.getContext('2d')!.getImageData(0, 0, w, hh).data); onProg((i + 1) / n * 0.6); if (i % 3 === 0) await sleep(); });
+  const [r, g, b] = [1, 3, 5].map((x) => parseInt(ex.color.slice(x, x + 2), 16)) as [number, number, number];
+  const enc = new GifEncoder({ width: w, height: hh, transparent: ex.bg === 'transparent', matte: [r, g, b], dither: ex.dither && size > 64, loop: 0 });
+  const st = Math.max(1, Math.floor(frames.length / 12));
+  enc.buildPalette(frames.filter((_, j) => j % st === 0));
+  for (let i = 0; i < frames.length; i++) { enc.addFrame(frames[i], 1000 / fps); onProg(0.6 + ((i + 1) / frames.length) * 0.4); if (i % 4 === 0) await sleep(); }
+  return enc.finish();
+}
+
+async function runExport(prog: HTMLElement, status: HTMLElement, result: HTMLElement) {
+  if (!project || exporting) return;
+  const p = project;
+  const bar = prog.firstElementChild as HTMLElement;
+  const setP = (f: number) => (bar.style.width = `${Math.round(f * 100)}%`);
+  exporting = true; result.replaceChildren(); status.textContent = 'Rendering…';
+  const base = safeName(p.name);
+  try {
+    if (ex.preset === 'emote') {
+      const sizes = [112, 56, 28];
+      const outs: { size: number; blob: Blob }[] = [];
+      for (let s = 0; s < sizes.length; s++) {
+        status.textContent = `Rendering ${sizes[s]} px…`;
+        const blob = await encodeGif(sizes[s], ex.fps, (f) => setP((s + f) / sizes.length));
+        outs.push({ size: sizes[s], blob });
+      }
+      const zip = await writeZip(await Promise.all(outs.map(async (o) => ({ path: `${base}_${o.size}.gif`, data: new Uint8Array(await o.blob.arrayBuffer()) }))));
+      result.append(h('div', { class: 'emote-row' }, ...outs.map((o) => h('figure', null, h('img', { src: URL.createObjectURL(o.blob), alt: `${o.size} px` }), h('figcaption', null, `${o.size}px · ${(o.blob.size / 1024).toFixed(0)} KB`, o.blob.size > 1024 * 1024 ? ' ⚠ over 1 MB' : '')))),
+        h('div', { class: 'row wrap' }, ...outs.map((o) => h('button', { class: 'btn small', onclick: () => download(o.blob, `${base}_${o.size}.gif`) }, `${o.size}px`)),
+          h('button', { class: 'btn primary', onclick: () => download(zip, `${base}_emotes.zip`) }, 'All as ZIP'), h('button', { class: 'btn', onclick: () => share(zip, `${base}_emotes.zip`) }, 'Share')),
+        h('p', { class: 'status' }, 'Twitch: animated emotes must be under 1 MB each and at most 60 frames. Lower the frame rate or loop length if needed.'));
+      status.textContent = 'Done.';
+    } else {
+      const k = ex.size / Math.max(p.width, p.height);
+      let w = Math.max(2, Math.round(p.width * k)), hh = Math.max(2, Math.round(p.height * k));
+      let blob: Blob;
+      if (ex.preset === 'gif') blob = await encodeGif(ex.size, ex.fps, setP);
+      else if (ex.preset === 'webp') {
+        const an = new WebPAnimator(w, hh);
+        await renderFrames(w, hh, ex.fps, async (c, i, n) => { const bl = await new Promise<Blob | null>((r) => c.toBlob(r, 'image/webp', 0.9)); an.addFrame(new Uint8Array(await bl!.arrayBuffer()), 1000 / ex.fps); setP((i + 1) / n); });
+        blob = an.finish();
+      } else {
+        if (!canEncodeMp4()) throw new Error('This browser cannot make MP4 here. Use GIF or WebP, or try Chrome.');
+        w &= ~1; hh &= ~1;
+        const mp = await Mp4Writer.create(w, hh, ex.fps, Math.round(Math.min(12e6, w * hh * ex.fps * 0.2)));
+        await renderFrames(w, hh, ex.fps, async (c, i, n) => { await mp.addFrame(c); setP((i + 1) / n); });
+        blob = await mp.finish();
+      }
+      const ext = ex.preset;
+      const name = `${base}.${ext}`;
+      const url = URL.createObjectURL(blob);
+      result.append(ext === 'mp4' ? h('video', { src: url, controls: true, loop: true, autoplay: true, muted: true, playsInline: true }) : h('img', { src: url, alt: 'Animation' }),
+        h('div', { class: 'status' }, `${name} · ${w} × ${hh} · ${(blob.size / 1048576).toFixed(2)} MB${blob.size > 8 * 1048576 ? ' — over 8 MB (VGen limit)' : ''}`),
+        h('div', { class: 'row wrap' }, h('button', { class: 'btn primary', onclick: () => download(blob, name) }, 'Download'), h('button', { class: 'btn', onclick: () => share(blob, name) }, 'Share')));
+      status.textContent = 'Done.';
+    }
+    setP(1);
+  } catch (e: any) { console.error(e); status.textContent = `Failed: ${e.message || e}`; setP(0); }
+  finally { exporting = false; last = performance.now(); }
+}
+
+// ---------- start ----------
+renderAll();
+showStart();
+(window as any).__anim = { get project() { return project; }, importFiles, evaluate };

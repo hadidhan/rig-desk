@@ -1,6 +1,9 @@
 # Rig Desk
 
-A tablet workbench for Live2D models. Open a model ZIP, check it, make quick revisions, and record clips — no laptop, no Cubism Viewer.
+A tablet workbench with two modes, chosen on the home screen:
+
+- **Preview & edit VTuber model** — open a Live2D model ZIP, check it, make quick revisions, track your face (camera or iFacialMocap), record clips.
+- **Animate your illustration** — import a layered PSD from Clip Studio, let a template animate it by layer names (hair bend, blink, breathing, look-around, bounce…), fine-tune per layer, export emote packs (GIF 112/56/28) or looping GIF / WebP / MP4.
 
 ## What it does
 
@@ -24,7 +27,7 @@ Open it once while online: the app saves the Live2D Cubism Core and the face-tra
 
 ## Change the app
 
-Source is in `source/` (TypeScript). Edit, then run `source/build.sh` (needs [bun](https://bun.sh)). After uploading a new `app.js`, change `VERSION` in `sw.js` so installed copies update.
+Source is in `source/` (TypeScript; `src/animate/` is the Animate mode). Edit, then run `source/build.sh` (needs [bun](https://bun.sh)). After uploading a new `app.js`, change `VERSION` in `sw.js` so installed copies update.
 
 ## Licences
 

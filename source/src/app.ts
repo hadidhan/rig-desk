@@ -7,6 +7,7 @@ import { WebPAnimator, canEncodeWebP } from './webp';
 import { Mp4Writer, canEncodeMp4 } from './mp4';
 import { FaceTracker, INPUTS, BLENDSHAPES, autoMapping, inputRange, MapRow } from './tracking';
 import { listRecent, getRecent, saveRecent, deleteRecent } from './store';
+import { installTips } from './ui';
 
 // ---------- tiny DOM helper (text is always set as text, never parsed as HTML) ----------
 type Attrs = Record<string, any> | null;
@@ -495,7 +496,7 @@ function buildModelTab() {
   add('Pose', refs.Pose ? 'yes' : 'no');
   b.append(h('h2', null, 'This model'), h('div', { class: 'card' }, dl));
 
-  const changes = h('div', { class: 'note', id: 'changes' });
+  const changes = h('div', { class: 'status', id: 'changes' });
   b.append(h('h2', null, 'Revisions'), changes,
     h('div', { class: 'row wrap' },
       h('button', { class: 'btn primary', onclick: exportZip }, 'Export revised ZIP'),
@@ -515,7 +516,7 @@ function buildModelTab() {
       h('button', { class: 'btn', onclick: () => bgInput.click() }, bgMedia ? 'Change picture / video' : 'Picture, GIF or video…'),
       bgMedia ? h('button', { class: 'btn danger', onclick: () => { clearBgMedia(); buildModelTab(); } }, 'Remove') : null),
     bgMedia ? h('div', { class: 'row', style: 'margin-top:8px' }, h('span', { class: 'muted grow' }, bgMedia.name), fitSel) : h('p', { class: 'note' }, 'Your own picture, animated GIF or MP4 sits behind the model and can be recorded with it.'),
-  h('p', { class: 'note' }, 'Cubism Core and Framework © Live2D Inc., used under the Live2D Proprietary and Open Software licenses.'));
+  h('p', { class: 'status' }, 'Cubism Core and Framework © Live2D Inc., used under the Live2D Proprietary and Open Software licenses.'));
 }
 function setBg(c: string) { stage.classList.remove(...BGS, 'bg-custom'); stage.classList.add(c); const i = BGS.indexOf(c); if (i >= 0) bgIndex = i; }
 
@@ -637,7 +638,7 @@ function buildMotionTab() {
 
   // motions
   b.append(h('h2', null, 'Motions'));
-  if (!m.motionList.length) b.append(h('p', { class: 'note' }, 'This model has no motion files.'));
+  if (!m.motionList.length) b.append(h('p', { class: 'status' }, 'This model has no motion files.'));
   const loop = h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: m.loopMotion, onchange: (e: any) => (m.loopMotion = e.target.checked) }), 'Loop the motion I play');
   b.append(h('div', { class: 'row wrap' }, loop, h('button', { class: 'btn small', onclick: () => { m.playMotion(null); renderMo(); } }, 'Stop')));
   const moWrap = h('div');
@@ -665,7 +666,7 @@ function toggleParams() {
 }
 function renderToggles(el: HTMLElement) {
   el.replaceChildren();
-  if (!model) { el.append(h('p', { class: 'note' }, 'Open a model first.')); return; }
+  if (!model) { el.append(h('p', { class: 'status' }, 'Open a model first.')); return; }
   const m = model;
   const ex = [...m.expressionJson.keys()];
   const params = toggleParams();
@@ -692,7 +693,7 @@ function renderToggles(el: HTMLElement) {
     }
     el.append(h('div', { class: 'muted', style: 'margin:10px 0 6px' }, 'Switch parameters'), wrap);
   }
-  if (!ex.length && !params.length) el.append(h('p', { class: 'note' }, 'No toggles found. In Params, tap ★ on any parameter to make it a switch here.'));
+  if (!ex.length && !params.length) el.append(h('p', { class: 'status' }, 'No toggles found. In Params, tap ★ on any parameter to make it a switch here.'));
   else el.append(h('p', { class: 'note' }, 'Tap ★ in Params to choose which parameters appear here.'));
 }
 $('#hudToggles').onclick = () => {
@@ -772,7 +773,7 @@ function buildPhysicsTab() {
   b.replaceChildren();
   if (!model) return;
   const m = model;
-  if (!m.physicsJson) { b.append(h('p', { class: 'note' }, 'This model has no physics3.json.')); return; }
+  if (!m.physicsJson) { b.append(h('p', { class: 'status' }, 'This model has no physics3.json.')); return; }
   const pj = m.physicsJson;
   const pname = (id: string) => m.params.find((p) => p.id === id)?.name || id;
 
@@ -942,7 +943,7 @@ function buildRecordTab() {
     h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: rec.gifDither, onchange: (e: any) => (rec.gifDither = e.target.checked) }), 'GIF: light dithering (smoother gradients)'));
 
   const prog = h('div', { class: 'progress' }, h('i'));
-  const status = h('div', { class: 'note' });
+  const status = h('div', { class: 'status' });
   const result = h('div', { class: 'result' });
   const go = (fmtName: 'gif' | 'webp' | 'mp4') => renderClip(fmtName, prog, status, result);
   const webpOk = canEncodeWebP(), mp4Ok = canEncodeMp4();
@@ -972,7 +973,7 @@ function showResult(wrap: HTMLElement, blob: Blob, ext: string) {
   const url = URL.createObjectURL(blob);
   const media = ext === 'mp4' || ext === 'webm' ? h('video', { src: url, controls: true, loop: true, autoplay: true, muted: true, playsInline: true }) : h('img', { src: url, alt: 'Rendered clip' });
   const big = blob.size > 8 * 1048576;
-  wrap.replaceChildren(media, h('div', { class: 'note' }, `${name} · ${(blob.size / 1048576).toFixed(2)} MB${big ? ' — over 8 MB (VGen limit): try a smaller size, lower fps or a shorter clip' : ''}`),
+  wrap.replaceChildren(media, h('div', { class: 'status' }, `${name} · ${(blob.size / 1048576).toFixed(2)} MB${big ? ' — over 8 MB (VGen limit): try a smaller size, lower fps or a shorter clip' : ''}`),
     h('div', { class: 'row wrap' }, h('button', { class: 'btn primary', onclick: () => download(blob, name) }, 'Download'), h('button', { class: 'btn', onclick: () => share(blob, name) }, 'Share')));
 }
 
@@ -1126,7 +1127,7 @@ function buildTrackTab() {
   }
   const ipIn = h('input', { type: 'text', inputMode: 'decimal', placeholder: 'e.g. 192.168.43.120', value: ifm.ip });
   const addrIn = h('input', { type: 'text', value: ifm.addr });
-  const ifmState = h('div', { class: 'note' }, tracker.ifmInfo.connected ? 'Bridge connected' : 'Not connected');
+  const ifmState = h('div', { class: 'status' }, tracker.ifmInfo.connected ? 'Bridge connected' : 'Not connected');
   const ifmBtn = h('button', { class: 'btn primary' }, tracker.ifmInfo.connected ? 'Disconnect' : 'Connect');
   ifmBtn.onclick = () => {
     if (tracker.ifmInfo.connected) { tracker.disconnectIfm(); if (model) model.tracking = null; ifmBtn.textContent = 'Connect'; ifmState.textContent = 'Not connected'; return; }
@@ -1181,7 +1182,7 @@ function buildTrackTab() {
   const bars: { r: MapRow; i: HTMLElement; v: HTMLElement }[] = [];
   const renderRows = () => {
     list.replaceChildren(); bars.length = 0;
-    if (!model) { list.append(h('p', { class: 'note' }, 'Open a model to set up the mapping.')); return; }
+    if (!model) { list.append(h('p', { class: 'status' }, 'Open a model to set up the mapping.')); return; }
     tracker.rows.forEach((r, k) => {
       const inSel = h('select', { onchange: () => { r.input = inSel.value; [r.inMin, r.inMax] = inputRange(r.input); renderRows(); saveMapping(); } },
         h('optgroup', { label: 'Tracking inputs' }, ...INPUTS.map(([n, , , d]) => h('option', { value: n, selected: r.input === n }, `${n} · ${d}`))),
@@ -1223,6 +1224,7 @@ function buildTrackTab() {
   }, 120);
 }
 
+installTips(document.body);
 buildAll();
 renderRecent();
 (window as any).__rigdesk = { get model() { return model; }, readJson, tracker };

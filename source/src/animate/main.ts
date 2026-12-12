@@ -1323,7 +1323,15 @@ function bindTo(l: Layer, boneIds: string[]) {
   if (old && !isBone(old)) for (const id of boneIds) {
     let r = byId(id), g = 0;
     while (r && r.parent && isBone(byId(r.parent) || ({} as Layer)) && g++ < 40) r = byId(r.parent);
-    if (r && !r.parent) r.parent = old.id;
+    if (r && !r.parent) {
+      // the old parent bends with bones itself: hang on its nearest bone, so the skeleton follows the bend
+      if (old.skin?.length) {
+        const cand = old.skin.map((id) => byId(id)).filter((x): x is Layer => !!x && x.id !== r!.id && !descendants(r!.id).has(x.id));
+        let best: Layer | null = null, bd = Infinity;
+        for (const c of cand) { const t2 = boneTail(c); const d = segDist(r.pivot, c.pivot, t2); if (d < bd) { bd = d; best = c; } }
+        r.parent = best ? best.id : old.id;
+      } else r.parent = old.id;
+    }
   }
   l.skin = [...new Set([...(l.skin || []), ...boneIds])];
   if (old && isBone(old)) l.parent = null;

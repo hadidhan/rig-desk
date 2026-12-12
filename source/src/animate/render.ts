@@ -1,6 +1,6 @@
 // WebGL renderer for Animate projects: each layer is a small mesh (so it can bend),
 // drawn with premultiplied alpha, PSD clipping via the stencil buffer, and simple blend modes.
-import { Layer, Pose, Project, bendOffset, skinWeights, boneTail } from './rig';
+import { Layer, Pose, Project, bendOffset, skinWeights, boneTail, drawOrder } from './rig';
 
 const VS = `#version 300 es
 in vec2 aPos; in vec2 aUv;
@@ -78,13 +78,16 @@ export class AnimRenderer {
     gl.vertexAttribPointer(this.loc.pos, 2, gl.FLOAT, false, 16, 0);
     gl.vertexAttribPointer(this.loc.uv, 2, gl.FLOAT, false, 16, 8);
 
-    const draws = p.layers.filter((l) => !l.isGroup && l.kind !== 'bone');
+    const order = drawOrder(p);
+    const draws = order.filter((e) => !e.l.isGroup && e.l.kind !== 'bone');
     for (let i = 0; i < draws.length; i++) {
-      const l = draws[i];
-      if (l.clip) continue; // drawn with its base below
-      const clipped: Layer[] = [];
-      for (let j = i + 1; j < draws.length && draws[j].clip; j++) clipped.push(draws[j]);
-      if (clipped.length) {
+      const { l, clipBy } = draws[i];
+      if (clipBy) continue; // drawn with the parent that clips it
+      if (l.clip) continue;  // drawn with the layer below it
+      const clipped = [];
+      for (let j = i + 1; j < draws.length && draws[j].l.clip && !draws[j].clipBy; j++) clipped.push(draws[j].l);
+      const kids = l.clipChildren ? draws.filter((e) => e.clipBy === l.id).map((e) => e.l) : [];
+      if (clipped.length || kids.length) {
         // base writes the stencil where it has paint; clipped layers only draw there
         gl.enable(gl.STENCIL_TEST);
         gl.clear(gl.STENCIL_BUFFER_BIT);
@@ -93,7 +96,7 @@ export class AnimRenderer {
         this.drawLayer(l, pose, 0.004);
         gl.stencilFunc(gl.EQUAL, 1, 0xff);
         gl.stencilOp(gl.KEEP, gl.KEEP, gl.KEEP);
-        for (const c of clipped) this.drawLayer(c, pose, 0);
+        for (const c of [...kids, ...clipped]) this.drawLayer(c, pose, 0);
         gl.disable(gl.STENCIL_TEST);
       } else this.drawLayer(l, pose, 0);
     }

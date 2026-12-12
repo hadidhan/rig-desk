@@ -1,7 +1,7 @@
 // Rig Desk — Animate: turn a layered illustration (PSD from Clip Studio) into a looping animation.
 import { readPsd, PsdNode } from './psd';
 import { AnimRenderer } from './render';
-import { BEHAVIORS, Behavior, BehaviorType, Key, Layer, Mat, PROPS, Project, Prop, Sim, TEMPLATES, apply, applyTemplate, boneTail, defaultBehavior, defaultPhysics, evaluate, inv, isBone, sampleKeys, setKey } from './rig';
+import { BEHAVIORS, Behavior, BehaviorType, Key, Layer, Mat, Movement, PROPS, Project, Prop, Sim, TEMPLATES, apply, applyTemplate, boneTail, defaultBehavior, defaultMovement, defaultPhysics, drawOrder, evaluate, inv, isBone, migrateLayer, sampleKeys, setKey } from './rig';
 import { GifEncoder } from '../gif';
 import { WebPAnimator, canEncodeWebP } from '../webp';
 import { Mp4Writer, canEncodeMp4 } from '../mp4';
@@ -83,14 +83,17 @@ const tlEase = h('select', { class: 'tl-ease', title: 'Easing from the selected 
 const tlCanvas = h('canvas', { class: 'tl-canvas' });
 const timeline = h('div', { id: 'timeline' }, h('div', { class: 'tl-bar' }, tlPlay, tlTime, tlRec, tlKey, tlDel, tlEase), tlCanvas);
 
+// right: inspector with Remix-style tabs; left: the layer tree (always visible)
 const tabs = h('nav', { class: 'tabs' });
 const bodies: Record<string, HTMLElement> = {};
-const TABS: [string, string][] = [['layers', 'Layers'], ['bones', 'Bones'], ['motion', 'Motion'], ['template', 'Template'], ['export', 'Export'], ['project', 'Project']];
+const TABS: [string, string][] = [['properties', 'Properties'], ['movement', 'Movement'], ['physics', 'Physics'], ['bones', 'Bones'], ['model', 'Model'], ['export', 'Export']];
 for (const [id, label] of TABS) {
-  tabs.append(h('button', { 'data-tab': id, class: id === 'layers' ? 'on' : '', onclick: () => showTab(id) }, label));
-  bodies[id] = h('div', { class: 'tab-body', hidden: id !== 'layers' });
+  tabs.append(h('button', { 'data-tab': id, class: id === 'properties' ? 'on' : '', onclick: () => showTab(id) }, label));
+  bodies[id] = h('div', { class: 'tab-body', hidden: id !== 'properties' });
 }
-const panel = h('aside', { id: 'panel' }, tabs, ...Object.values(bodies));
+bodies.layers = h('div', { class: 'tab-body layers-body' });
+const panel = h('aside', { id: 'panel' }, tabs, ...TABS.map(([id]) => bodies[id]));
+const layersPanel = h('aside', { id: 'layersPanel' }, bodies.layers);
 const nameLbl = h('div', { class: 'model-name' }, 'No illustration open');
 const undoBtn = h('button', { class: 'btn', title: 'Undo (Ctrl+Z)', disabled: true }, 'Undo');
 const header = h('header', { class: 'top' },
@@ -99,15 +102,17 @@ const header = h('header', { class: 'top' },
   nameLbl,
   h('div', { class: 'top-actions' }, undoBtn, h('button', { class: 'btn primary', onclick: () => pickImport() }, 'Import'), h('button', { class: 'btn', onclick: () => showTab('export') }, 'Export')));
 const work = h('div', { class: 'work' }, stage, timeline);
-root.append(header, h('main', null, work, panel));
+root.append(header, h('main', { class: 'anim-main' }, layersPanel, work, panel));
 installTips(root);
-let activeTab = 'layers';
+let activeTab = 'properties';
 function showTab(id: string) {
+  if (id === 'layers' || id === 'motion') id = id === 'motion' ? 'movement' : 'properties';
+  if (id === 'template' || id === 'project') id = 'model';
   activeTab = id;
   tabs.querySelectorAll('button').forEach((b) => b.classList.toggle('on', (b as HTMLElement).dataset.tab === id));
-  for (const [k, el] of Object.entries(bodies)) el.hidden = k !== id;
+  for (const [k] of TABS) bodies[k].hidden = k !== id;
   if (id === 'bones') { if (tool === 'layer') tool = 'bone'; }
-  else if (id === 'layers') tool = 'layer';
+  else tool = 'layer';
   renderTools();
   render[id]?.();
 }
@@ -122,6 +127,8 @@ let project: Project | null = null;
 let projectId = '';
 let blobs: Record<string, Blob> = {};
 let selected: string | null = null;
+const selection = new Set<string>();  // multi-select (selected = the main one)
+let multiMode = false;                // iPad: taps add to the selection
 let selKey: { prop: Prop; t: number } | null = null;
 let renderer: AnimRenderer;
 try { renderer = new AnimRenderer(canvas); } catch (e: any) { toast(e.message, true); throw e; }
@@ -135,7 +142,8 @@ const BGS = ['bg-checker', 'bg-white', 'bg-black', 'bg-green'];
 let bgI = 0;
 bgBtn.onclick = () => { stage.classList.remove(BGS[bgI]); bgI = (bgI + 1) % BGS.length; stage.classList.add(BGS[bgI]); };
 fullBtn.onclick = () => { const on = document.body.classList.toggle('full'); fullBtn.textContent = on ? 'Show menus' : 'Full view'; };
-tlPlay.onclick = () => { playing = !playing; tlPlay.textContent = playing ? 'Pause' : 'Play'; };
+function togglePlay() { playing = !playing; tlPlay.textContent = playing ? 'Pause' : 'Play'; }
+tlPlay.onclick = togglePlay;
 tlRec.onclick = () => { recording = !recording; tlRec.classList.toggle('on', recording); toast(recording ? 'Record on: moving or rotating on the stage adds keyframes' : 'Record off: moving or rotating changes the resting pose'); };
 tlKey.onclick = () => { const l = sel(); if (!l || !project) { toast('Select a layer or bone first'); return; } keyAll(l); changed(); };
 tlDel.onclick = () => {
@@ -193,7 +201,15 @@ function undo() {
   toast('Undone');
 }
 undoBtn.onclick = undo;
-window.addEventListener('keydown', (e) => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !(e.target as HTMLElement).closest('input,select,textarea')) { e.preventDefault(); undo(); } });
+window.addEventListener('keydown', (e) => {
+  const typing = !!(e.target as HTMLElement).closest('input,select,textarea,[contenteditable]');
+  if (typing) return;
+  const k = e.key.toLowerCase();
+  if ((e.ctrlKey || e.metaKey) && k === 'z') { e.preventDefault(); undo(); return; }
+  if ((e.ctrlKey || e.metaKey) && k === 'c' && project && sel()) { e.preventDefault(); copyMotion(); return; }
+  if ((e.ctrlKey || e.metaKey) && k === 'v' && project && clip) { e.preventDefault(); pasteMotion(false); return; }
+  if (e.code === 'Space' && project) { e.preventDefault(); (document.activeElement as HTMLElement | null)?.blur?.(); togglePlay(); }
+});
 
 // ---------- import ----------
 async function importFiles(files: File[]) {
@@ -240,7 +256,8 @@ async function importPsd(file: File) {
   await add(psd.root, null);
   if (!layers.some((l) => !l.isGroup)) throw new Error('No visible pixels found in this PSD');
   const p: Project = { version: 1, name: file.name.replace(/\.psd$/i, ''), width: psd.width, height: psd.height, loop: 2, blinks: [0.6], lookMode: 'wander', lookAmount: 1.2, template: 'idle', layers };
-  applyTemplate(p, psd.width <= 1200 && psd.width === psd.height ? 'bounce' : 'idle');
+  useTemplate(p, psd.width <= 1200 && psd.width === psd.height ? 'bounce' : 'idle');
+  for (const l of p.layers) if (!l.parent && /(^|\b)(background|bg|latar)(\b|$)/i.test(l.name)) l.z = -100;
   await loadProject(p, files, uid());
   toast(`Imported ${layers.filter((l) => !l.isGroup).length} layers. Template "${TEMPLATES.find((x) => x.id === p.template)?.label}" applied.`);
 }
@@ -275,15 +292,22 @@ async function importImages(files: File[]) {
   }
   if (!layers.length) throw new Error('These images are empty');
   const p: Project = { version: 1, name: sorted[0].name.replace(/\.\w+$/, ''), width: W, height: H, loop: 2, blinks: [0.6], lookMode: 'none', lookAmount: 1.2, template: 'bounce', layers };
-  applyTemplate(p, 'bounce');
+  useTemplate(p, 'bounce');
   await loadProject(p, out, uid());
   toast(layers.length === 1 ? 'One picture: it can bounce, wobble, float or spin. For hair and blinking, import a layered PSD.' : `Imported ${layers.length} layers`);
 }
 
+/** apply a template and turn its motions into Remix-style movement values */
+function useTemplate(p: Project, id: string) {
+  for (const l of p.layers) l.mv = defaultMovement();
+  applyTemplate(p, id);
+  for (const l of p.layers) migrateLayer(l, p);
+}
 async function loadProject(p: Project, files: Record<string, Blob>, id: string) {
+  for (const l of p.layers) migrateLayer(l, p);
   renderer.clear();
   for (const l of p.layers) if (!l.isGroup && files[l.id]) await renderer.setImage(l.id, files[l.id]);
-  project = p; blobs = files; projectId = id; selected = null; t = 0; selKey = null;
+  project = p; blobs = files; projectId = id; selected = null; selection.clear(); t = 0; selKey = null;
   sim.reset(); undoStack.length = 0; lastSnap = JSON.stringify(p); undoBtn.disabled = true;
   nameLbl.textContent = p.name;
   empty.hidden = true;
@@ -445,6 +469,11 @@ function drawOverlay() {
     const p0 = toScreen(newBone.x0, newBone.y0), p1 = toScreen(newBone.x1, newBone.y1);
     ctx.strokeStyle = '#f4d23c'; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(p0.x, p0.y); ctx.lineTo(p1.x, p1.y); ctx.stroke();
   }
+  for (const o of selLayers()) {
+    if (o.id === selected || isBone(o) || (o.isGroup && !o.w)) continue;
+    const q = posedBox(o);
+    ctx.strokeStyle = 'rgba(244,210,60,.55)'; ctx.setLineDash([5, 4]); ctx.lineWidth = 1.2; ctx.beginPath(); q.forEach((v, i) => (i ? ctx.lineTo(v.x, v.y) : ctx.moveTo(v.x, v.y))); ctx.closePath(); ctx.stroke(); ctx.setLineDash([]);
+  }
   const l = sel();
   if (!l || isBone(l) || l.isGroup && !l.w) return;
   const pts = posedBox(l);
@@ -526,6 +555,7 @@ let pinch: { d: number; cx: number; cy: number } | null = null;
 let lastTap = 0, wasPinch = false;
 let act: null | { kind: 'move' | 'rotate' | 'pivot' | 'bone-rot' | 'bone-head' | 'bone-new'; l?: Layer; start: { x: number; y: number }; v0: Record<string, number> } = null;
 let newBone: { x0: number; y0: number; x1: number; y1: number } | null = null;
+let group: { l: Layer; x: number; y: number }[] = [];
 const loc = (e: PointerEvent) => { const r = stage.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
 const near = (a: { x: number; y: number }, b: { x: number; y: number }, d: number) => Math.hypot(a.x - b.x, a.y - b.y) < d;
 function inPoly(p: { x: number; y: number }, poly: { x: number; y: number }[]) {
@@ -540,7 +570,7 @@ function segDist(p: { x: number; y: number }, a: { x: number; y: number }, b: { 
 }
 function pickLayer(p: { x: number; y: number }): Layer | null {
   if (!project) return null;
-  const draws = project.layers.filter((l) => !l.isGroup && !isBone(l) && (pose?.alpha.get(l.id) ?? 0) > 0.05);
+  const draws = drawOrder(project).map((e) => e.l).filter((l) => !l.isGroup && !isBone(l) && (pose?.alpha.get(l.id) ?? 0) > 0.05);
   for (let i = draws.length - 1; i >= 0; i--) if (inPoly(p, posedBox(draws[i]))) return draws[i];
   return null;
 }
@@ -550,7 +580,17 @@ function pickBone(p: { x: number; y: number }): Layer | null {
   for (const b of project.layers.filter(isBone)) { const { head, tail } = boneEnds(b); const d = segDist(p, head, tail); if (d < bd) { bd = d; best = b; } }
   return best;
 }
-function select(id: string | null) { selected = id; selKey = null; render.layers(); render.bones(); render.motion(); }
+function select(id: string | null, additive = false) {
+  if (additive && id) {
+    if (selection.has(id) && selection.size > 1) { selection.delete(id); if (selected === id) selected = [...selection][selection.size - 1]; }
+    else { selection.add(id); selected = id; }
+  } else { selection.clear(); if (id) selection.add(id); selected = id; }
+  selKey = null;
+  renderAll();
+}
+/** selected layers; when a parent and its child are both selected, only the parent counts for moving */
+function selLayers(): Layer[] { return project ? project.layers.filter((l) => selection.has(l.id)) : []; }
+function selRoots(): Layer[] { const s = selLayers(); return s.filter((l) => !s.some((o) => o !== l && descendants(o.id).has(l.id))); }
 
 stage.addEventListener('pointerdown', (e) => {
   if ((e.target as HTMLElement).closest('.hud, #empty')) return;
@@ -579,10 +619,13 @@ stage.addEventListener('pointerdown', (e) => {
     if (near(p, rotHandle(l), 20)) { act = { kind: 'rotate', l, start: p, v0: { rot: propNow(l, 'rot') } }; dragging = true; return; }
     const pw = pivotWorld(l), pv = toScreen(pw.x, pw.y);
     if (near(p, pv, 20)) { act = { kind: 'pivot', l, start: p, v0: { x: l.pivot.x, y: l.pivot.y } }; dragging = true; return; }
-    if (inPoly(p, posedBox(l))) { act = { kind: 'move', l, start: p, v0: { x: propNow(l, 'x'), y: propNow(l, 'y'), lx: l.x, ly: l.y, px: l.pivot.x, py: l.pivot.y } }; dragging = true; return; }
+    if (!(e.shiftKey || e.ctrlKey || e.metaKey || multiMode) && inPoly(p, posedBox(l))) {
+      group = selRoots().filter((x) => x !== l && !isBone(x)).map((x) => ({ l: x, x: propNow(x, 'x'), y: propNow(x, 'y') }));
+      act = { kind: 'move', l, start: p, v0: { x: propNow(l, 'x'), y: propNow(l, 'y'), lx: l.x, ly: l.y, px: l.pivot.x, py: l.pivot.y } }; dragging = true; return;
+    }
   }
   if (pickParentFor) { const hit = pickBone(p) || pickLayer(p); if (hit && hit.id !== pickParentFor) { tryPickParent(hit); return; } }
-  if (tool === 'layer') { const hit = pickLayer(p); if (hit) { select(hit.id); return; } }
+  if (tool === 'layer') { const hit = pickLayer(p); if (hit) { select(hit.id, e.shiftKey || e.ctrlKey || e.metaKey || multiMode); return; } }
   const now = performance.now();
   if (now - lastTap < 300) { fit(); lastTap = 0; } else lastTap = now;
   setPointer(p);
@@ -617,7 +660,13 @@ stage.addEventListener('pointermove', (e) => {
     const d0 = apply(ip, c0.x, c0.y), d1 = apply(ip, c.x, c.y);
     const dx = d1.x - d0.x, dy = d1.y - d0.y;
     if (act.kind === 'bone-head' && !recording) { l.pivot = { x: act.v0.px + dx, y: act.v0.py + dy }; }
-    else { setProp(l, 'x', Math.round(act.v0.x + dx)); setProp(l, 'y', Math.round(act.v0.y + dy)); }
+    else {
+      setProp(l, 'x', Math.round(act.v0.x + dx)); setProp(l, 'y', Math.round(act.v0.y + dy));
+      for (const g of group) {
+        const gi = inv(parentWorld(g.l)), a0 = apply(gi, c0.x, c0.y), a1 = apply(gi, c.x, c.y);
+        setProp(g.l, 'x', Math.round(g.x + a1.x - a0.x)); setProp(g.l, 'y', Math.round(g.y + a1.y - a0.y));
+      }
+    }
     render.motionValues?.();
     return;
   }
@@ -651,7 +700,7 @@ const up = (e: PointerEvent) => {
       changed();
     }
   } else if (act) changed();
-  act = null; newBone = null; dragging = false; wasPinch = false; pointer.x = 0; pointer.y = 0;
+  act = null; newBone = null; group = []; dragging = false; wasPinch = false; pointer.x = 0; pointer.y = 0;
 };
 stage.addEventListener('pointerup', up); stage.addEventListener('pointercancel', up);
 stage.addEventListener('contextmenu', (e) => e.preventDefault());
@@ -673,7 +722,7 @@ function renderTools() {
     toolChip.append(
       h('button', { class: 'hbtn' + (tool === 'bone' ? ' on' : ''), onclick: () => { tool = 'bone'; renderTools(); } }, 'Select / pose bone'),
       h('button', { class: 'hbtn' + (tool === 'bone-new' ? ' on' : ''), onclick: () => { tool = 'bone-new'; renderTools(); toast('Drag on the picture from the joint to the tip. A new bone becomes a child of the selected bone.'); } }, '+ Draw bone'));
-  } else toolChip.append(h('span', { class: 'fps' }, 'Tap a layer to select · drag to move · ⟳ to rotate · yellow dot = anchor'));
+  } else toolChip.append(h('span', { class: 'fps' }, multiMode ? 'Select many: tap layers to add or remove' : 'Tap a layer to select (Shift/Ctrl = add) · drag to move · ⟳ rotate · yellow dot = anchor'));
 }
 
 // drag & drop files
@@ -682,9 +731,10 @@ window.addEventListener('drop', (e) => { e.preventDefault(); const f = [...(e.da
 
 // ---------- panels ----------
 const render: Record<string, () => void> = {
-  layers: renderLayers, bones: renderBones, motion: renderMotion, template: renderTemplate, export: renderExport, project: renderProject,
+  layers: renderLayers, properties: renderProperties, movement: renderMovement, physics: renderPhysics, bones: renderBones, model: renderModel, export: renderExport,
+  motion: () => { renderProperties(); renderMovement(); renderPhysics(); },
 };
-function renderAll() { for (const k of ['layers', 'bones', 'motion', 'template', 'export', 'project']) render[k](); renderTools(); }
+function renderAll() { for (const k of ['layers', 'properties', 'movement', 'physics', 'bones', 'model', 'export']) render[k](); renderTools(); }
 function changed() { autosave(); snapshotSoon(); }
 const byId = (id: string | null) => (id ? project?.layers.find((x) => x.id === id) || null : null);
 function descendants(id: string): Set<string> {
@@ -693,11 +743,26 @@ function descendants(id: string): Set<string> {
   return out;
 }
 function depthOf(l: Layer) { let d = 0, q: Layer | null = l; while (q?.parent && d < 30) { d++; q = byId(q.parent); } return d; }
-function rename(l: Layer) {
-  const inp = h('input', { type: 'text', value: l.name });
-  modal((close) => [h('h3', null, 'Rename'), inp, h('div', { class: 'row', style: 'margin-top:12px' },
-    h('button', { class: 'btn primary', onclick: () => { l.name = inp.value.trim() || l.name; close(); changed(); renderAll(); } }, 'Save'), h('button', { class: 'btn', onclick: close }, 'Cancel'))]);
-  setTimeout(() => { inp.focus(); inp.select(); }, 50);
+const kidsOf = (pid: string | null) => project!.layers.filter((x) => (x.parent || null) === pid && !isBone(x));
+const hasKids = (l: Layer) => project!.layers.some((x) => x.parent === l.id && !isBone(x));
+
+/** rename in place: Enter or tapping away saves, Esc cancels */
+function rename(l: Layer, anchor?: HTMLElement | null) {
+  const target = anchor || (bodies.layers.querySelector(`.layer-row[data-id="${l.id}"] .t`) as HTMLElement | null);
+  if (!target) { showTab('properties'); setTimeout(() => (bodies.properties.querySelector('.name-input') as HTMLInputElement | null)?.select(), 30); return; }
+  const inp = h('input', { type: 'text', class: 'inline-name', value: l.name, enterkeyhint: 'done' });
+  let done = false;
+  const finish = (save: boolean) => {
+    if (done) return; done = true;
+    if (save) { const v = inp.value.trim(); if (v && v !== l.name) { l.name = v; changed(); } }
+    renderAll();
+  };
+  inp.addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Enter') { e.preventDefault(); finish(true); } else if (e.key === 'Escape') finish(false); });
+  inp.addEventListener('blur', () => finish(true));
+  inp.addEventListener('click', (e) => e.stopPropagation());
+  inp.addEventListener('pointerdown', (e) => e.stopPropagation());
+  target.replaceWith(inp);
+  inp.focus(); inp.select();
 }
 function removeNode(l: Layer) {
   const p = project!;
@@ -706,23 +771,39 @@ function removeNode(l: Layer) {
     if (x.skin) x.skin = x.skin.filter((id) => id !== l.id);
   }
   p.layers.splice(p.layers.indexOf(l), 1);
-  if (selected === l.id) selected = null;
-  changed(); renderAll();
-}
-/** move an image one step up (+1) or down (-1) in drawing order */
-function moveZ(l: Layer, dir: 1 | -1) {
-  const arr = project!.layers;
-  const draws = arr.filter((x) => !x.isGroup && !isBone(x));
-  const i = draws.indexOf(l), j = i + dir;
-  if (j < 0 || j >= draws.length) return;
-  const other = draws[j];
-  const ai = arr.indexOf(l), bi = arr.indexOf(other);
-  arr[ai] = other; arr[bi] = l;
-  changed(); renderLayers();
+  selection.delete(l.id);
+  if (selected === l.id) selected = [...selection][0] || null;
 }
 function parentOptions(l: Layer) {
   const banned = descendants(l.id); banned.add(l.id);
   return project!.layers.filter((x) => !banned.has(x.id));
+}
+
+// ----- order in the array = order among siblings (top of the list = behind, like Remix) -----
+function blockOf(l: Layer): Layer[] {
+  const d = descendants(l.id);
+  return project!.layers.filter((x) => x.id === l.id || d.has(x.id));
+}
+function takeBlock(l: Layer): Layer[] { const arr = project!.layers; const b = blockOf(l); for (const x of b) arr.splice(arr.indexOf(x), 1); return b; }
+function putLast(l: Layer) { const b = takeBlock(l); project!.layers.push(...b); }
+function putBefore(l: Layer, target: Layer) {
+  if (blockOf(l).includes(target)) return;
+  const b = takeBlock(l), arr = project!.layers;
+  const i = Math.min(...blockOf(target).map((x) => arr.indexOf(x)));
+  arr.splice(i, 0, ...b);
+}
+function putAfter(l: Layer, target: Layer) {
+  if (blockOf(l).includes(target)) return;
+  const b = takeBlock(l), arr = project!.layers;
+  const i = Math.max(...blockOf(target).map((x) => arr.indexOf(x)));
+  arr.splice(i + 1, 0, ...b);
+}
+/** move up (-1, further behind) or down (+1, more in front) among its siblings */
+function stepOrder(l: Layer, dir: 1 | -1) {
+  const sib = kidsOf(l.parent || null);
+  const i = sib.indexOf(l), j = i + dir;
+  if (j < 0 || j >= sib.length) return;
+  if (dir < 0) putBefore(l, sib[j]); else putAfter(l, sib[j]);
 }
 
 // PNGTuber+ style: "Set parent", then tap the new parent (in the list or on the stage)
@@ -733,7 +814,8 @@ function startPickParent() {
   if (!l) { toast('Select the layer that should follow first'); return; }
   pickParentFor = l.id;
   pickBanner.hidden = false;
-  pickBanner.replaceChildren(h('span', null, `Tap the new parent for "${l.name}" (a layer, folder or bone)`), h('button', { class: 'btn small', onclick: () => endPickParent() }, 'Cancel'));
+  const n = selRoots().length;
+  pickBanner.replaceChildren(h('span', null, n > 1 ? `Tap the new parent for the ${n} selected layers` : `Tap the new parent for "${l.name}"`), h('button', { class: 'btn small', onclick: () => endPickParent() }, 'Cancel'));
   renderLayers();
 }
 function endPickParent() { pickParentFor = null; pickBanner.hidden = true; renderLayers(); }
@@ -743,52 +825,71 @@ function tryPickParent(target: Layer | null): boolean {
   const child = byId(pickParentFor);
   pickParentFor = null; pickBanner.hidden = true;
   if (!child || !target) { renderLayers(); return true; }
-  setParent(child, target);
+  const movers = selection.has(child.id) ? selRoots() : [child];
+  setParentMany(movers, target);
   return true;
 }
-function setParent(child: Layer, target: Layer | null) {
-  if (target && (target.id === child.id || descendants(child.id).has(target.id))) { toast("Can't: that would make a loop", true); renderLayers(); return; }
-  child.parent = target ? target.id : null;
-  if (target) child.skin = undefined;
-  // keep folders tidy: a child sits right above its new parent's other children in the drawing order
-  if (target && !isBone(target)) placeAbove(child, lastDescendantIndex(target));
+/** make target the parent; the moved layers go to the bottom of its children (drawn in front of them) */
+function setParentMany(list: Layer[], target: Layer | null) {
+  const ok = list.filter((c) => !(target && (target.id === c.id || descendants(c.id).has(target.id))));
+  if (!ok.length) { toast("Can't: that would make a loop", true); renderLayers(); return; }
+  for (const c of ok) { c.parent = target ? target.id : null; if (target && isBone(target)) c.skin = undefined; putLast(c); }
   sim.reset(); changed(); renderAll();
-  toast(target ? `${child.name} → follows ${target.name}` : `${child.name} is top level now`);
+  toast(target ? `${ok.length > 1 ? `${ok.length} layers` : ok[0].name} → child of ${target.name}` : `${ok.length > 1 ? `${ok.length} layers are` : `${ok[0].name} is`} top level now`);
 }
-function blockOf(l: Layer): Layer[] {
-  const d = descendants(l.id);
-  return project!.layers.filter((x) => x.id === l.id || (d.has(x.id) && !isBone(x)));
+function setParent(child: Layer, target: Layer | null) { setParentMany([child], target); }
+function groupIntoFolder() {
+  const p = project!;
+  const list = selRoots().filter((l) => !isBone(l));
+  const first = list[0] || null;
+  const boxes = list.length ? list : p.layers.filter((l) => !l.isGroup && !isBone(l));
+  const x0 = Math.min(...boxes.map((k) => k.x)), y0 = Math.min(...boxes.map((k) => k.y));
+  const x1 = Math.max(...boxes.map((k) => k.x + k.w)), y1 = Math.max(...boxes.map((k) => k.y + k.h));
+  const f: Layer = { id: uid(), name: 'folder', parent: first ? first.parent : null, isGroup: true, kind: 'folder', x: x0, y: y0, w: x1 - x0, h: y1 - y0, opacity: 1, visible: true, clip: false, blend: 'normal', pivot: { x: Math.round((x0 + x1) / 2), y: Math.round((y0 + y1) / 2) }, depth: 0, behaviors: [], mv: defaultMovement(), z: 0 };
+  if (first) p.layers.splice(p.layers.indexOf(first), 0, f); else p.layers.push(f);
+  for (const l of list) l.parent = f.id;
+  for (const l of list) putLast(l);
+  selection.clear(); selection.add(f.id); selected = f.id;
+  sim.reset(); changed(); renderAll();
+  toast(list.length ? `Put ${list.length} layer${list.length > 1 ? 's' : ''} in a new folder` : 'New folder');
 }
-function lastDescendantIndex(l: Layer): number {
-  const arr = project!.layers, d = descendants(l.id);
-  let idx = arr.indexOf(l);
-  arr.forEach((x, i) => { if (d.has(x.id) && !isBone(x)) idx = Math.max(idx, i); });
-  return idx;
+async function duplicateSelected() {
+  const p = project!;
+  const made: string[] = [];
+  for (const root of selRoots()) {
+    const block = blockOf(root);
+    const map = new Map<string, string>();
+    for (const x of block) map.set(x.id, uid());
+    const copies = block.map((x) => {
+      const c: Layer = JSON.parse(JSON.stringify(x));
+      c.id = map.get(x.id)!;
+      c.parent = x.id === root.id ? x.parent : map.get(x.parent!) || x.parent;
+      if (x.id === root.id) c.name = `${x.name} copy`;
+      return c;
+    });
+    for (const c of copies) { const src = [...map.entries()].find(([, v]) => v === c.id)![0]; if (blobs[src]) { blobs[c.id] = blobs[src]; await renderer.setImage(c.id, blobs[c.id]); } }
+    const i = Math.max(...block.map((x) => p.layers.indexOf(x)));
+    p.layers.splice(i + 1, 0, ...copies);
+    made.push(copies[0].id);
+  }
+  if (!made.length) return;
+  selection.clear(); made.forEach((id) => selection.add(id)); selected = made[made.length - 1];
+  changed(); renderAll(); toast(`Duplicated ${made.length}`);
 }
-/** move a layer (with its children) so it is drawn just above array index i */
-function placeAbove(l: Layer, i: number) {
-  const arr = project!.layers;
-  const block = blockOf(l);
-  const anchor = arr[i];
-  for (const b of block) arr.splice(arr.indexOf(b), 1);
-  const j = anchor && !block.includes(anchor) ? arr.indexOf(anchor) + 1 : Math.min(i, arr.length);
-  arr.splice(j, 0, ...block);
-}
-function placeBelow(l: Layer, target: Layer) {
-  const arr = project!.layers;
-  const block = blockOf(l);
-  if (block.includes(target)) return;
-  for (const b of block) arr.splice(arr.indexOf(b), 1);
-  const tb = blockOf(target);
-  const first = Math.min(...tb.map((x) => arr.indexOf(x)));
-  arr.splice(first, 0, ...block);
+function deleteSelected() {
+  const list = selLayers();
+  if (!list.length) return;
+  for (const l of list) if (project!.layers.includes(l)) removeNode(l);
+  selection.clear(); selected = null;
+  sim.reset(); changed(); renderAll();
 }
 
 // Remix style: drag a row onto another row to make it the parent, or between rows to reorder
 let rowDrag: { id: string; ghost: HTMLElement; target: HTMLElement | null; where: 'in' | 'above' | 'below' | null } | null = null;
 function startRowDrag(e: PointerEvent, l: Layer, row: HTMLElement) {
   e.preventDefault(); e.stopPropagation();
-  const ghost = h('div', { class: 'drag-ghost' }, l.name);
+  const movers = selection.has(l.id) ? selRoots() : [l];
+  const ghost = h('div', { class: 'drag-ghost' }, movers.length > 1 ? `${movers.length} layers` : l.name);
   document.body.append(ghost);
   rowDrag = { id: l.id, ghost, target: null, where: null };
   row.classList.add('dragging');
@@ -796,10 +897,11 @@ function startRowDrag(e: PointerEvent, l: Layer, row: HTMLElement) {
     if (!rowDrag) return;
     ghost.style.left = `${ev.clientX + 12}px`; ghost.style.top = `${ev.clientY + 8}px`;
     document.querySelectorAll('.drop-in,.drop-above,.drop-below').forEach((x) => x.classList.remove('drop-in', 'drop-above', 'drop-below'));
-    const el = (document.elementFromPoint(ev.clientX, ev.clientY) as HTMLElement | null)?.closest('.layer-row') as HTMLElement | null;
-    const topZone = (document.elementFromPoint(ev.clientX, ev.clientY) as HTMLElement | null)?.closest('.drop-top');
-    rowDrag.target = el && el.dataset.id !== l.id ? el : null; rowDrag.where = null;
-    if (topZone) { rowDrag.where = 'above'; (topZone as HTMLElement).classList.add('drop-above'); rowDrag.target = topZone as HTMLElement; return; }
+    const hit = document.elementFromPoint(ev.clientX, ev.clientY) as HTMLElement | null;
+    const el = hit?.closest('.layer-row') as HTMLElement | null;
+    const topZone = hit?.closest('.drop-top') as HTMLElement | null;
+    rowDrag.target = el && !movers.some((m) => m.id === el.dataset.id) ? el : null; rowDrag.where = null;
+    if (topZone) { rowDrag.where = 'in'; topZone.classList.add('drop-in'); rowDrag.target = topZone; return; }
     if (!rowDrag.target) return;
     const r = rowDrag.target.getBoundingClientRect(), y = (ev.clientY - r.top) / r.height;
     rowDrag.where = y < 0.28 ? 'above' : y > 0.72 ? 'below' : 'in';
@@ -810,261 +912,454 @@ function startRowDrag(e: PointerEvent, l: Layer, row: HTMLElement) {
     ghost.remove(); row.classList.remove('dragging');
     const d = rowDrag; rowDrag = null;
     if (!d || !d.target || !d.where || !project) { renderLayers(); return; }
-    const child = byId(d.id)!;
-    if (d.target.classList.contains('drop-top')) { setParent(child, null); placeAbove(child, project.layers.length - 1); changed(); renderLayers(); return; }
+    if (d.target.classList.contains('drop-top')) { setParentMany(movers, null); return; }
     const target = byId(d.target.dataset.id || null);
     if (!target) { renderLayers(); return; }
-    if (d.where === 'in') { setParent(child, target); return; }
+    if (d.where === 'in') { setParentMany(movers, target); return; }
     // reorder next to the target, as its sibling
-    if (descendants(child.id).has(target.id)) { renderLayers(); return; }
-    child.parent = target.parent; if (child.parent) child.skin = undefined;
-    if (d.where === 'above') placeAbove(child, lastDescendantIndex(target)); else placeBelow(child, target);
+    const ok = movers.filter((m) => !descendants(m.id).has(target.id));
+    for (const m of ok) m.parent = target.parent;
+    if (d.where === 'above') for (const m of ok) putBefore(m, target);
+    else for (const m of [...ok].reverse()) putAfter(m, target);
     sim.reset(); changed(); renderAll();
   };
   window.addEventListener('pointermove', move); window.addEventListener('pointerup', upFn); window.addEventListener('pointercancel', upFn);
   move(e);
 }
 
+function iconBtn(label: string, title: string, on: () => void, opts: { disabled?: boolean; cls?: string } = {}) {
+  return h('button', { class: 'tool-btn' + (opts.cls ? ' ' + opts.cls : ''), title, 'aria-label': title, disabled: !!opts.disabled, onclick: on }, label);
+}
+let lastRowTap = { id: '', t: 0 };
 function renderLayers() {
   const b = bodies.layers; b.replaceChildren();
+  b.append(h('h2', null, 'Layers'), h('p', { class: 'note' }, 'Same as PNGTuber Remix: the top of the list is drawn at the back, the bottom in front. Drag ⠿ onto a layer or folder to make it the parent (the layer goes to the bottom of its children), or between rows to reorder. A parent is drawn behind its children; use Z Order in Properties to put a parent in front of some of its children. Shift/Ctrl-click (or "Many" on iPad) selects several layers. Double-click a name to rename; Enter saves.'));
   if (!project) { b.append(h('p', { class: 'status' }, 'Import an illustration to see its layers.')); return; }
   const p = project;
-  b.append(h('h2', null, 'Layers'), h('p', { class: 'note' }, 'Like PNGTuber Remix: any layer can be the parent of another, folders group layers, ↑↓ change which layer is in front. Tap a layer (here or on the stage) to select it; tap its name again to rename. Clip = only show where the layer below has paint.'));
   const l0 = sel();
-  b.append(h('div', { class: 'row wrap' },
-    h('button', { class: 'btn small', onclick: () => {
-      const f: Layer = { id: uid(), name: 'folder', parent: l0 && !isBone(l0) ? l0.parent : null, isGroup: true, kind: 'folder', x: 0, y: 0, w: p.width, h: p.height, opacity: 1, visible: true, clip: false, blend: 'normal', pivot: { x: p.width / 2, y: p.height / 2 }, depth: 0, behaviors: [] };
-      p.layers.push(f); if (l0 && !isBone(l0)) l0.parent = f.id; select(f.id); changed(); renderAll();
-    } }, '+ Folder'),
-    h('button', { class: 'btn small', disabled: !l0 || isBone(l0), onclick: () => l0 && rename(l0) }, 'Rename'),
-    h('button', { class: 'btn small danger', disabled: !l0 || isBone(l0), onclick: () => l0 && removeNode(l0) }, 'Delete'),
-    h('button', { class: 'btn small' + (pickParentFor ? ' primary' : ''), disabled: !l0, onclick: () => (pickParentFor ? endPickParent() : startPickParent()) }, 'Set parent'),
-    h('button', { class: 'btn small', disabled: !l0 || !l0.parent, onclick: () => l0 && setParent(l0, null) }, 'Unparent')),
+  const n = selection.size;
+  b.append(h('div', { class: 'tool-row' },
+    iconBtn('+ Folder', n > 1 ? 'Put the selected layers in a new folder' : 'New folder (the selected layer goes inside)', groupIntoFolder),
+    iconBtn('Rename', 'Rename (Enter saves)', () => l0 && rename(l0), { disabled: !l0 }),
+    iconBtn('Duplicate', 'Duplicate the selected layers with their children', () => duplicateSelected(), { disabled: !n }),
+    iconBtn('Delete', 'Delete the selected layers (children move up a level)', deleteSelected, { disabled: !n, cls: 'danger' })),
+    h('div', { class: 'tool-row' },
+      iconBtn('Set parent', 'Then tap the new parent in the list or on the picture', () => (pickParentFor ? endPickParent() : startPickParent()), { disabled: !l0, cls: pickParentFor ? 'on' : '' }),
+      iconBtn('Unlink', 'Remove from its parent (top level)', () => setParentMany(selRoots(), null), { disabled: !selLayers().some((l) => l.parent) }),
+      iconBtn('▲', 'Move up the list (further behind)', () => { for (const l of selRoots()) stepOrder(l, -1); changed(); renderAll(); }, { disabled: !n }),
+      iconBtn('▼', 'Move down the list (more in front)', () => { for (const l of [...selRoots()].reverse()) stepOrder(l, 1); changed(); renderAll(); }, { disabled: !n }),
+      iconBtn(multiMode ? 'Many ✓' : 'Many', 'Select many: each tap adds or removes a layer', () => { multiMode = !multiMode; renderLayers(); renderTools(); }, { cls: multiMode ? 'on' : '' })),
     pickBanner);
-  // tree: children under their parent, siblings in front-to-back order
-  const order = new Map(p.layers.map((l, i) => [l.id, i]));
+  if (n > 1) b.append(h('div', { class: 'sel-count' }, `${n} selected`, h('button', { class: 'linkish', onclick: () => select(null) }, 'clear')));
   const rows: Layer[] = [];
-  const walk = (parent: string | null, guard = 0) => {
-    for (const l of p.layers.filter((x) => (x.parent || null) === parent && !isBone(x)).sort((a, c) => (order.get(c.id)! - order.get(a.id)!))) { rows.push(l); if (guard < 30) walk(l.id, guard + 1); }
-  };
+  const walk = (parent: string | null, guard = 0) => { for (const l of kidsOf(parent)) { rows.push(l); if (!l.collapsed && guard < 30) walk(l.id, guard + 1); } };
   walk(null);
-  // layers parented to bones are listed under a "bones" heading at the end
   for (const bn of p.layers.filter(isBone)) walk(bn.id);
   const list = h('div', { class: 'layer-list' + (pickParentFor ? ' picking' : '') });
   list.append(h('div', { class: 'drop-top' }, 'Drop here = top level'));
   for (const l of rows) {
-    const isImg = !l.isGroup;
-    const tags = [l.behaviors.length ? l.behaviors.map((x) => BEHAVIORS.find((d) => d.type === x.type)?.label.split(' ')[0]).join('·') : '', l.keys && Object.values(l.keys).some((k) => k?.length) ? '◆' : '', l.physics?.on ? 'physics' : '', l.skin?.length ? 'mesh' : ''].filter(Boolean).join(' ');
     const par = byId(l.parent);
-    const name = h('span', { class: 't' }, (l.isGroup ? '▾ ' : '') + l.name, par && isBone(par) ? h('small', { class: 'muted' }, ` → ${par.name}`) : null);
-    const handle = h('span', { class: 'handle', title: 'Drag onto a layer or folder to make it the parent; drag between rows to reorder' }, '⠿');
-    const row = h('div', { class: 'list-item layer-row' + (selected === l.id ? ' on' : '') + (pickParentFor === l.id ? ' picking-self' : ''), 'data-id': l.id, style: `padding-left:${4 + depthOf(l) * 14}px` }, handle, name, tags ? h('small', { class: 'tag' }, tags) : null);
+    const kids = hasKids(l);
+    const twisty = kids ? h('button', { class: 'twisty', title: l.collapsed ? 'Open' : 'Close', 'aria-label': l.collapsed ? 'Open folder' : 'Close folder' }, l.collapsed ? '▸' : '▾') : h('span', { class: 'twisty-sp' });
+    twisty.addEventListener('click', (e) => { e.stopPropagation(); l.collapsed = !l.collapsed; autosave(); renderLayers(); });
+    twisty.addEventListener('dblclick', (e) => e.stopPropagation());
+    const mvTag = motionTag(l);
+    const name = h('span', { class: 't' }, (l.isGroup ? '📁 ' : '') + l.name, par && isBone(par) ? h('small', { class: 'muted' }, ` → ${par.name}`) : null);
+    const handle = h('span', { class: 'handle', title: 'Drag onto a layer to make it the parent, or between rows to reorder' }, '⠿');
+    const zb = l.z ? h('small', { class: 'zbadge', title: 'Z Order' }, `z${l.z > 0 ? '+' : ''}${l.z}`) : null;
+    const row = h('div', { class: 'list-item layer-row' + (selection.has(l.id) ? (selected === l.id ? ' on' : ' on2') : '') + (pickParentFor === l.id ? ' picking-self' : ''), 'data-id': l.id, style: `padding-left:${2 + depthOf(l) * 14}px` }, handle, twisty, name, zb, mvTag ? h('small', { class: 'tag' }, mvTag) : null);
     handle.addEventListener('pointerdown', (e) => startRowDrag(e, l, row));
-    row.onclick = () => { if (tryPickParent(l)) return; if (selected === l.id) rename(l); else select(l.id); };
-    if (isImg) {
-      const clip = h('button', { class: 'mini' + (l.clip ? ' on' : ''), title: 'Clip to the layer below' }, 'Clip');
-      clip.onclick = (e) => { e.stopPropagation(); l.clip = !l.clip; changed(); renderLayers(); };
-      row.append(clip,
-        h('button', { class: 'mini', title: 'Bring forward', onclick: (e: Event) => { e.stopPropagation(); moveZ(l, 1); } }, '↑'),
-        h('button', { class: 'mini', title: 'Send backward', onclick: (e: Event) => { e.stopPropagation(); moveZ(l, -1); } }, '↓'));
-    }
-    const eye = h('button', { class: 'mini' + (l.visible ? ' on' : ''), title: 'Show / hide' }, l.visible ? 'On' : 'Off');
+    row.onclick = (e) => {
+      if (tryPickParent(l)) return;
+      // double click / double tap on the name = rename (the list re-renders after the first click, so time it ourselves)
+      const now = performance.now(), dbl = lastRowTap.id === l.id && now - lastRowTap.t < 450;
+      lastRowTap = { id: l.id, t: now };
+      const add = e.shiftKey || e.ctrlKey || e.metaKey || multiMode;
+      if (dbl && !add) { lastRowTap = { id: '', t: 0 }; rename(l); return; }
+      select(l.id, add);
+    };
+    const eye = h('button', { class: 'mini eye' + (l.visible ? ' on' : ''), title: 'Show / hide', 'aria-label': 'Show or hide' }, l.visible ? '👁' : '—');
     eye.onclick = (e) => { e.stopPropagation(); l.visible = !l.visible; changed(); renderLayers(); };
     row.append(eye);
     list.append(row);
   }
   b.append(list);
 }
+function motionTag(l: Layer) {
+  const m = l.mv, t2: string[] = [];
+  if (m) { if (m.xAmp || m.yAmp) t2.push('move'); if (m.rotDeg || m.autoRot) t2.push('rot'); if (m.drag) t2.push('drag'); if (m.turnAmp || m.nodAmp) t2.push('3D'); if (m.scaleAmp) t2.push('pulse'); }
+  for (const b of l.behaviors) t2.push(BEHAVIORS.find((d) => d.type === b.type)?.label.split(' ')[0].toLowerCase() || b.type);
+  if (l.physics?.on) t2.push('phys');
+  if (l.skin?.length) t2.push('mesh');
+  if (l.keys && Object.values(l.keys).some((k) => k?.length)) t2.push('◆');
+  return t2.join(' · ');
+}
 
+// ----- small form helpers (number box + slider, like Remix) -----
+let syncPivotInputs = () => {};
+function slider(label: string, min: number, max: number, step: number, get: () => number, set: (v: number) => void, unit = '', extra?: Node | null) {
+  const num = h('input', { type: 'number', class: 'num', step, value: +get().toFixed(3) });
+  const r = h('input', { type: 'range', min, max, step, value: get() });
+  r.oninput = () => { set(+r.value); num.value = String(+(+r.value).toFixed(3)); changed(); };
+  num.oninput = () => { if (num.value === '' || isNaN(+num.value)) return; set(+num.value); r.value = num.value; changed(); };
+  num.addEventListener('keydown', (e) => { if (e.key === 'Enter') num.blur(); });
+  return h('div', { class: 'srow' }, h('span', { class: 'slabel' }, label, unit ? h('small', null, ` ${unit}`) : null), num, r, extra || h('span', { class: 'srev-sp' }));
+}
+function revBtn(title: string, on: () => void) {
+  return h('button', { class: 'srev', title, 'aria-label': title, onclick: () => on() }, '⇄');
+}
+function section(title: string, help: string | null, ...kids: (Node | null)[]) {
+  return h('section', { class: 'insp' }, h('h3', null, title), help ? h('p', { class: 'note' }, help) : null, ...kids);
+}
+function numField(label: string, get: () => number, set: (v: number) => void, step = 1) {
+  const inp = h('input', { type: 'number', step, value: Math.round(get() * 100) / 100 });
+  inp.oninput = () => { if (inp.value === '' || isNaN(+inp.value)) return; set(+inp.value); changed(); };
+  inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') inp.blur(); });
+  return h('label', { class: 'field' }, label, inp);
+}
+function check(label: string, get: () => boolean, set: (v: boolean) => void, after?: () => void) {
+  return h('label', { class: 'check box' }, h('input', { type: 'checkbox', checked: get(), onchange: (e: any) => { set(e.target.checked); changed(); after?.(); } }), label);
+}
+function parentSelect(l: Layer) {
+  const opts = parentOptions(l);
+  const s = h('select', null, h('option', { value: '', selected: !l.parent }, '— none (top level) —'),
+    ...opts.map((o) => h('option', { value: o.id, selected: o.id === l.parent }, (isBone(o) ? '🦴 ' : o.isGroup ? '📁 ' : '') + o.name)));
+  s.onchange = () => setParent(l, byId(s.value || null));
+  return s;
+}
+function inspHead(l: Layer, b: HTMLElement) {
+  const n = selection.size;
+  const nameIn = h('input', { type: 'text', class: 'name-input', value: l.name, enterkeyhint: 'done' });
+  const save = () => { const v = nameIn.value.trim(); if (v && v !== l.name) { l.name = v; changed(); renderLayers(); } };
+  nameIn.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); save(); nameIn.blur(); } else if (e.key === 'Escape') { nameIn.value = l.name; nameIn.blur(); } });
+  nameIn.addEventListener('blur', save);
+  b.append(h('div', { class: 'insp-head' }, h('span', { class: 'kind' }, isBone(l) ? '🦴' : l.isGroup ? '📁' : '🖼'), nameIn));
+  if (n > 1) b.append(h('div', { class: 'multi-note' }, `${n} layers selected: changes here apply to all of them`));
+}
+
+// ----- Properties (Remix: Layout, Visibility, Reaction) -----
+function renderProperties() {
+  const b = bodies.properties; b.replaceChildren();
+  (render as any).motionValues = () => {};
+  syncPivotInputs = () => {};
+  const l = sel();
+  if (!project || !l) { b.append(h('p', { class: 'status' }, project ? 'Select a layer (in the list on the left or on the picture).' : 'Import an illustration first.')); return; }
+  inspHead(l, b);
+  // layout: position / rotation / size are the pose (keyframes while ● Record is on)
+  const inputs: Partial<Record<Prop, HTMLInputElement>> = {};
+  const pf = (label: string, prop: Prop, step: number) => {
+    const inp = h('input', { type: 'number', step, value: +propNow(l, prop).toFixed(2) });
+    inp.oninput = () => { if (inp.value === '' || isNaN(+inp.value)) return; setProp(l, prop, +inp.value); changed(); };
+    inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') inp.blur(); });
+    inputs[prop] = inp;
+    const keyed = !!l.keys?.[prop]?.length;
+    return h('label', { class: 'field' + (keyed ? ' keyed' : '') }, `${label}${keyed ? ' ◆' : ''}`, inp);
+  };
+  (render as any).motionValues = () => { for (const pr of PROPS) { const i = inputs[pr.id]; if (i && document.activeElement !== i) i.value = String(+propNow(l, pr.id).toFixed(2)); } };
+  const zIn = h('input', { type: 'number', step: 1, value: l.z || 0 });
+  const setZ = (v: number) => { for (const x of selLayers()) x.z = Math.round(v); zIn.value = String(Math.round(v)); changed(); renderLayers(); };
+  zIn.oninput = () => { if (zIn.value !== '' && !isNaN(+zIn.value)) setZ(+zIn.value); };
+  zIn.addEventListener('keydown', (e) => { if (e.key === 'Enter') zIn.blur(); });
+  const zField = h('label', { class: 'field' }, 'Z Order', h('div', { class: 'zrow' }, h('button', { class: 'mini', onclick: () => setZ((l.z || 0) - 1), 'aria-label': 'Z minus' }, '−'), zIn, h('button', { class: 'mini', onclick: () => setZ((l.z || 0) + 1), 'aria-label': 'Z plus' }, '+')));
+  b.append(section('Layout', 'Pos, Rotation and Size are the resting pose. With ● Record on, changing them adds a keyframe at the playhead (◆). Z Order decides who is in front, freely: it is added to the parent\'s Z, and a child with a lower Z than its parent (for example −1) is drawn behind the parent. Use it to put a body in front of a back-hair child. Offset is the anchor the layer rotates and bends around (the yellow dot).',
+    h('div', { class: 'grid2' }, pf('Pos-X', 'x', 1), pf('Pos-Y', 'y', 1), zField, pf('Rotation', 'rot', 1)),
+    !isBone(l) ? h('div', { class: 'grid2' }, numField('Offset-X', () => l.pivot.x, (v) => (l.pivot.x = v)), numField('Offset-Y', () => l.pivot.y, (v) => (l.pivot.y = v))) : null,
+    !isBone(l) ? h('div', { class: 'chips small-chips' }, ...([['Top', 0.5, 0.02], ['Center', 0.5, 0.5], ['Bottom', 0.5, 0.98], ['Left', 0.02, 0.5], ['Right', 0.98, 0.5]] as const).map(([t2, fx, fy]) => h('button', { class: 'chip', onclick: () => { l.pivot = { x: Math.round(l.x + l.w * fx), y: Math.round(l.y + l.h * fy) }; changed(); renderProperties(); } }, `Anchor ${t2}`))) : null,
+    h('div', { class: 'grid2' }, pf('Size-X', 'sx', 0.01), pf('Size-Y', 'sy', 0.01), pf('Turn Y (3D)', 'ry', 1), pf('Turn X (3D)', 'rx', 1)),
+    h('div', { class: 'row wrap' }, h('button', { class: 'btn small', onclick: () => { keyAll(l); changed(); renderAll(); } }, '◆ Key all here'), h('button', { class: 'btn small danger', onclick: () => { l.keys = {}; changed(); renderAll(); toast('Keyframes cleared'); } }, 'Clear keyframes'))));
+  // keep the anchor inputs in step with dragging the yellow dot
+  const offs = b.querySelectorAll<HTMLInputElement>('.insp .grid2:nth-of-type(2) input');
+  syncPivotInputs = () => { if (offs[0]) { offs[0].value = String(Math.round(l.pivot.x)); offs[1].value = String(Math.round(l.pivot.y)); } };
+  if (!isBone(l)) {
+    const blend = h('select', { onchange: (e: any) => { for (const x of selLayers()) x.blend = e.target.value; changed(); } }, ...['normal', 'multiply', 'screen', 'add'].map((v) => h('option', { value: v, selected: l.blend === v }, v[0].toUpperCase() + v.slice(1))));
+    b.append(section('Visibility', 'Clip children = the children only show where this layer has paint (Remix). Clip to layer below = the Photoshop/Clip Studio clipping from your PSD. Flip mirrors the layer and its children.',
+      h('div', { class: 'grid2' }, check('Visible', () => l.visible, (v) => { for (const x of selLayers()) x.visible = v; }, renderLayers), h('label', { class: 'field' }, 'Blend', blend)),
+      slider('Opacity', 0, 1, 0.01, () => propNow(l, 'op'), (v) => { for (const x of selLayers()) setProp(x, 'op', v); }),
+      h('div', { class: 'grid2' },
+        check('Flip Horizontally', () => !!l.flipX, (v) => { for (const x of selLayers()) x.flipX = v; }),
+        check('Flip Vertically', () => !!l.flipY, (v) => { for (const x of selLayers()) x.flipY = v; }),
+        check('Clip Children', () => !!l.clipChildren, (v) => { for (const x of selLayers()) x.clipChildren = v; }),
+        !l.isGroup ? check('Clip to layer below', () => l.clip, (v) => { for (const x of selLayers()) x.clip = v; }) : h('span'))));
+    // reaction (Should Blink / Should Talk), stored as blink/talk motions
+    const blinkB = l.behaviors.find((x) => x.type === 'blink');
+    const blinkSel = h('select', null, ...[['', 'Disabled'], ['squash', 'Squash shut (whole eye)'], ['open', 'Eye open: hide while blinking'], ['closed', 'Eye closed: show while blinking']].map(([v, t2]) => h('option', { value: v, selected: (blinkB?.role || '') === v }, t2)));
+    blinkSel.onchange = () => { for (const x of selLayers()) { x.behaviors = x.behaviors.filter((y) => y.type !== 'blink'); if (blinkSel.value) x.behaviors.push({ ...defaultBehavior('blink'), role: blinkSel.value as any }); } changed(); renderLayers(); };
+    const talkB = l.behaviors.find((x) => x.type === 'talk');
+    const talkSel = h('select', null, h('option', { value: '', selected: !talkB }, 'Disabled'), h('option', { value: '1', selected: !!talkB }, 'Cycle my children (mouth shapes)'));
+    talkSel.onchange = () => { l.behaviors = l.behaviors.filter((y) => y.type !== 'talk'); if (talkSel.value) l.behaviors.push(defaultBehavior('talk')); changed(); renderProperties(); renderLayers(); };
+    b.append(section('Reaction', 'Should Blink: for eyes. Put the open and closed eye in a folder and set the open one to "Eye open" and the closed one to "Eye closed", or set a whole eye to "Squash shut". Blinks per loop are set in Model. Should Talk: the children of this layer (mouth shapes) take turns. Depth: how far the layer shifts when the character looks around (front parts +, back hair −).',
+      h('label', { class: 'field' }, 'Should Blink', blinkSel),
+      h('label', { class: 'field' }, 'Should Talk', talkSel),
+      talkB ? slider('Mouth frames per second', 1, 30, 1, () => talkB.amp, (v) => (talkB.amp = v)) : null,
+      slider('Depth', -1, 1, 0.05, () => l.depth, (v) => { for (const x of selLayers()) x.depth = v; })));
+  }
+  b.append(section('Parent', null, h('label', { class: 'field' }, 'Follows', parentSelect(l))));
+}
+
+// ----- Movement (Remix: X-Y Movements, Follow Through, Rotation) + simple presets -----
+let clip: { mv: Movement; behaviors: Behavior[]; physics?: Layer['physics'] } | null = null;
+function copyMotion() {
+  const l = sel(); if (!l) return;
+  clip = JSON.parse(JSON.stringify({ mv: l.mv || defaultMovement(), behaviors: l.behaviors.filter((x) => x.type !== 'talk'), physics: l.physics }));
+  toast(`Copied the motion and physics of ${l.name}`);
+  renderMovement(); renderPhysics();
+}
+function pasteMotion(mirror: boolean) {
+  if (!clip) { toast('Copy a layer\'s motion first'); return; }
+  const list = selLayers(); if (!list.length) return;
+  for (const l of list) {
+    const c = JSON.parse(JSON.stringify(clip)) as NonNullable<typeof clip>;
+    if (mirror) {
+      c.mv.xAmp = -c.mv.xAmp; c.mv.rotDeg = -c.mv.rotDeg; c.mv.rotSpeed = -c.mv.rotSpeed; c.mv.turnAmp = -c.mv.turnAmp;
+      const mn = c.mv.rotMin; c.mv.rotMin = -c.mv.rotMax; c.mv.rotMax = -mn;
+      for (const b of c.behaviors) if (b.type === 'bend' || b.type === 'sway') b.amp = -b.amp;
+    }
+    l.mv = c.mv;
+    l.behaviors = [...c.behaviors, ...l.behaviors.filter((x) => x.type === 'talk')];
+    if (c.physics) l.physics = c.physics; else if (l.physics) l.physics.on = false;
+  }
+  sim.reset(); changed(); renderAll();
+  toast(`Pasted${mirror ? ' (mirrored)' : ''} onto ${list.length} layer${list.length > 1 ? 's' : ''}`);
+}
+function copyBar() {
+  const n = selection.size;
+  return h('div', { class: 'tool-row copy-bar' },
+    iconBtn('Copy', 'Copy all motion and physics settings of this layer (Ctrl+C)', copyMotion),
+    iconBtn(n > 1 ? `Paste to ${n}` : 'Paste', 'Paste the copied motion and physics onto the selected layers (Ctrl+V)', () => pasteMotion(false), { disabled: !clip }),
+    iconBtn('Paste mirrored', 'Paste with left and right reversed (for the other ear, the other side of the hair…)', () => pasteMotion(true), { disabled: !clip }),
+    iconBtn('Reset', 'Remove all automatic motion from the selected layers', () => { for (const x of selLayers()) { x.mv = defaultMovement(); x.behaviors = x.behaviors.filter((y) => y.type === 'blink' || y.type === 'talk'); } sim.reset(); changed(); renderAll(); }, { cls: 'danger' }));
+}
+type Preset = { id: string; label: string; help: string; apply: (l: Layer, p: Project, i: number) => void };
+const PRESETS: Preset[] = [
+  { id: 'breathe', label: 'Breathe', help: 'Chest rises and falls', apply: (l) => addB(l, { ...defaultBehavior('breathe'), amp: 1.5 }) },
+  { id: 'float', label: 'Float', help: 'Drifts up and down', apply: (l, p) => { l.mv!.yAmp = -Math.round(p.height * 0.015); l.mv!.yFreq = 1; } },
+  { id: 'bounce', label: 'Bounce', help: 'Hops with squash', apply: (l) => addB(l, { ...defaultBehavior('bounce') }) },
+  { id: 'sway', label: 'Sway', help: 'Rocks around the anchor', apply: (l) => { l.mv!.rotDeg = 5; l.mv!.rotFreq = 1; } },
+  { id: 'hair', label: 'Hair sway', help: 'Bends like a strand (anchor at the root)', apply: (l, _p, i) => addB(l, { ...defaultBehavior('bend'), phase: (i * 0.08) % 1 }) },
+  { id: 'jelly', label: 'Jelly', help: 'Squishes wider and taller', apply: (l) => addB(l, { ...defaultBehavior('wobble') }) },
+  { id: 'slidex', label: 'Slide ↔', help: 'Moves left and right', apply: (l, p) => { l.mv!.xAmp = Math.round(p.width * 0.02); l.mv!.xFreq = 1; } },
+  { id: 'slidey', label: 'Slide ↕', help: 'Moves up and down', apply: (l, p) => { l.mv!.yAmp = Math.round(p.height * 0.02); l.mv!.yFreq = 1; } },
+  { id: 'spin', label: 'Spin', help: 'Turns all the way round', apply: (l) => { l.mv!.autoRot = true; l.mv!.rotSpeed = 1; } },
+  { id: 'pulse', label: 'Pulse', help: 'Grows and shrinks', apply: (l) => { l.mv!.scaleAmp = 6; l.mv!.scaleFreq = 2; } },
+  { id: 'turn', label: 'Turn ↔ (3D)', help: 'Looks left and right', apply: (l) => { l.mv!.turnAmp = 20; l.mv!.turnFreq = 1; } },
+  { id: 'nod', label: 'Nod ↕ (3D)', help: 'Looks up and down', apply: (l) => { l.mv!.nodAmp = 15; l.mv!.nodFreq = 1; } },
+];
+function addB(l: Layer, b: Behavior) { l.behaviors = l.behaviors.filter((x) => x.type !== b.type); l.behaviors.push(b); }
+function mvAll(key: keyof Movement, v: number | boolean) { for (const x of selLayers()) { x.mv = x.mv || defaultMovement(); (x.mv as any)[key] = v; } }
+function renderMovement() {
+  const b = bodies.movement; b.replaceChildren();
+  const l = sel();
+  if (!project || !l) { b.append(h('p', { class: 'status' }, project ? 'Select a layer first.' : 'Import an illustration first.')); return; }
+  const p = project;
+  l.mv = l.mv || defaultMovement();
+  const m = l.mv;
+  inspHead(l, b);
+  b.append(copyBar());
+  const pre = h('div', { class: 'preset-grid' });
+  PRESETS.forEach((pr) => pre.append(h('button', { class: 'preset', title: pr.help, onclick: () => { selLayers().forEach((x, i) => { x.mv = x.mv || defaultMovement(); pr.apply(x, p, i); }); sim.reset(); changed(); renderAll(); toast(`${pr.label} → ${selection.size} layer${selection.size > 1 ? 's' : ''}`); } }, pr.label)));
+  b.append(section('Quick motions', 'One tap adds a ready-made motion to every selected layer. Then fine-tune it with the sliders below. Every motion repeats a whole number of times per loop (Freq), so the GIF loops without a jump.', pre));
+  const W = p.width, H = p.height;
+  const rev = (keys: (keyof Movement)[]) => revBtn('Reverse direction', () => { for (const x of selLayers()) { x.mv = x.mv || defaultMovement(); for (const k of keys) (x.mv as any)[k] = -(x.mv as any)[k]; } changed(); renderMovement(); });
+  b.append(section('X-Y Movements', 'Sine-wave movement like Remix. X-Amp / Y-Amp = how far (in pixels), Freq = how many times per loop. ⇄ reverses the direction. Negative Y goes up first.',
+    slider('X-Amp', -Math.round(W / 4), Math.round(W / 4), 1, () => m.xAmp, (v) => mvAll('xAmp', v), 'px', rev(['xAmp'])),
+    slider('X-Freq', 1, 12, 1, () => m.xFreq, (v) => mvAll('xFreq', v)),
+    slider('Y-Amp', -Math.round(H / 4), Math.round(H / 4), 1, () => m.yAmp, (v) => mvAll('yAmp', v), 'px', rev(['yAmp'])),
+    slider('Y-Freq', 1, 12, 1, () => m.yFreq, (v) => mvAll('yFreq', v))));
+  b.append(section('Follow Through', 'Drag = weight: the layer trails behind when it or its parent moves (higher = heavier). Stretch = squash and stretch while moving up and down (needs Y-Amp).',
+    slider('Drag', 0, 10, 0.1, () => m.drag, (v) => mvAll('drag', v)),
+    slider('Stretch', 0, 50, 1, () => m.stretch, (v) => mvAll('stretch', v), '%')));
+  b.append(section('Rotation', 'Rot-Degree = how far it swings around the anchor, Rot-Freq = swings per loop. Min/Max limit the angle. Auto Rotation spins all the way round; Rot-Speed = turns per loop (negative = the other way).',
+    slider('Rot-Degree', -90, 90, 0.5, () => m.rotDeg, (v) => mvAll('rotDeg', v), '°', rev(['rotDeg', 'rotSpeed'])),
+    slider('Rot-Freq', 1, 12, 1, () => m.rotFreq, (v) => mvAll('rotFreq', v)),
+    slider('Min-Rot', -180, 0, 1, () => m.rotMin, (v) => mvAll('rotMin', v), '°'),
+    slider('Max-Rot', 0, 180, 1, () => m.rotMax, (v) => mvAll('rotMax', v), '°'),
+    check('Auto Rotation', () => m.autoRot, (v) => mvAll('autoRot', v), renderLayers),
+    m.autoRot ? slider('Rot-Speed', -6, 6, 1, () => m.rotSpeed, (v) => mvAll('rotSpeed', v || 1), 'turns') : null));
+  b.append(section('Scale & 3D turn', 'Scale-Amp makes it pulse bigger and smaller. Turn = left-right 3D turn (Y axis), Nod = up-down (X axis): the layer narrows like it turns, and children with Depth slide for a parallax effect.',
+    slider('Scale-Amp', -30, 30, 0.5, () => m.scaleAmp, (v) => mvAll('scaleAmp', v), '%', rev(['scaleAmp'])),
+    slider('Scale-Freq', 1, 12, 1, () => m.scaleFreq, (v) => mvAll('scaleFreq', v)),
+    slider('Turn-Amp', -60, 60, 1, () => m.turnAmp, (v) => mvAll('turnAmp', v), '°', rev(['turnAmp'])),
+    slider('Turn-Freq', 1, 12, 1, () => m.turnFreq, (v) => mvAll('turnFreq', v)),
+    slider('Nod-Amp', -60, 60, 1, () => m.nodAmp, (v) => mvAll('nodAmp', v), '°', rev(['nodAmp'])),
+    slider('Nod-Freq', 1, 12, 1, () => m.nodFreq, (v) => mvAll('nodFreq', v))));
+  b.append(section('Timing', 'Shifts when this layer\'s motion starts, so neighbours (hair strands, ears) don\'t move in perfect sync.',
+    slider('Offset', 0, 1, 0.01, () => m.phase, (v) => mvAll('phase', v)),
+    h('div', { class: 'row wrap' }, h('button', { class: 'btn small', onclick: () => { selLayers().forEach((x, i) => { x.mv = x.mv || defaultMovement(); x.mv.phase = +((i * 0.12) % 1).toFixed(2); x.behaviors.forEach((bb) => (bb.phase = +((i * 0.12) % 1).toFixed(2))); }); changed(); renderMovement(); toast('Offsets spread over the selected layers'); } }, 'Spread offsets over selected'))));
+  // extra motions that Remix does with shaders / appendages
+  const extra = h('div');
+  const shown = l.behaviors.map((bh, i) => ({ bh, i })).filter(({ bh }) => bh.type !== 'blink' && bh.type !== 'talk');
+  if (!shown.length) extra.append(h('p', { class: 'status' }, 'None. Hair sway, Breathe, Bounce and Jelly from Quick motions appear here.'));
+  shown.forEach(({ bh, i }) => extra.append(behaviorCard(l, bh, i)));
+  const add = h('select', null, h('option', { value: '' }, 'Add…'), ...BEHAVIORS.filter((d) => ['bend', 'breathe', 'bounce', 'wobble', 'look'].includes(d.type) && !(isBone(l) && d.type === 'bend')).map((d) => h('option', { value: d.type }, d.label)));
+  add.onchange = () => { if (!add.value) return; for (const x of selLayers()) addB(x, defaultBehavior(add.value as BehaviorType)); changed(); renderAll(); };
+  b.append(section('Wiggle & extras', 'Bend = hair or cloth bending from the anchor to the tip (Remix "Wiggle"). Breathe, Bounce, Jelly and Look are also here. Reverse flips the direction.', extra, add));
+}
+function behaviorCard(l: Layer, bh: Behavior, i: number) {
+  const d = BEHAVIORS.find((x) => x.type === bh.type)!;
+  const card = h('div', { class: 'maprow' });
+  card.append(h('div', { class: 'row' }, h('strong', { class: 'grow' }, d.label),
+    h('button', { class: 'mini' + (bh.amp < 0 ? ' on' : ''), title: 'Reverse direction', onclick: () => { bh.amp = -bh.amp; changed(); renderMovement(); } }, '⇄ Reverse'),
+    h('button', { class: 'mini danger', onclick: () => { l.behaviors.splice(i, 1); changed(); renderAll(); } }, 'Remove')));
+  const lo = Math.min(-d.amp[1], d.amp[0]);
+  card.append(slider('Amount', lo, d.amp[1], d.amp[2], () => bh.amp, (v) => (bh.amp = v), d.unit));
+  if (bh.type !== 'look') card.append(slider('Freq', 1, 12, 1, () => bh.cycles, (v) => (bh.cycles = v)), slider('Offset', 0, 1, 0.01, () => bh.phase, (v) => (bh.phase = v)));
+  if (bh.type === 'bend') card.append(slider('Wave root → tip', 0, 1, 0.01, () => bh.lag ?? 0.35, (v) => (bh.lag = v)));
+  if (bh.type === 'bounce') card.append(slider('Squash', 0, 1, 0.01, () => bh.squash ?? 0.5, (v) => (bh.squash = v)));
+  return card;
+}
+
+// ----- Physics (Remix "Enable Physics" / rotational drag) -----
+function renderPhysics() {
+  const b = bodies.physics; b.replaceChildren();
+  const l = sel();
+  if (!project || !l) { b.append(h('p', { class: 'status' }, project ? 'Select a layer or bone first.' : 'Import an illustration first.')); return; }
+  inspHead(l, b);
+  b.append(copyBar());
+  const ph = l.physics;
+  const all = (f: (x: Layer) => void) => { for (const x of selLayers()) f(x); sim.reset(); };
+  const presets: [string, Partial<NonNullable<Layer['physics']>>][] = [['Soft hair', { stiffness: 40, damping: 4, inertia: 1.6, gravity: 0.4, limit: 45 }], ['Bouncy', { stiffness: 90, damping: 3, inertia: 1.2, gravity: 0, limit: 35 }], ['Heavy', { stiffness: 25, damping: 8, inertia: 2.5, gravity: 1, limit: 60 }], ['Stiff', { stiffness: 160, damping: 12, inertia: 0.8, gravity: 0, limit: 20 }]];
+  b.append(section('Physics', 'Swing that follows the parent: when the parent moves (Movement, Bounce, keyframes…), this layer swings around its anchor and settles, like hair, ears, a tail or earrings. The parent must move, or nothing happens. Drag (in Movement) is the other kind of weight: position lag instead of swing.',
+    check('Enable Physics', () => !!ph?.on, (v) => all((x) => { if (v) x.physics = { ...(x.physics || defaultPhysics()), on: true }; else if (x.physics) x.physics.on = false; }), () => { renderPhysics(); renderLayers(); }),
+    h('div', { class: 'chips' }, ...presets.map(([n, v]) => h('button', { class: 'chip', onclick: () => { all((x) => (x.physics = { ...(x.physics || defaultPhysics()), ...v, on: true })); changed(); renderPhysics(); renderLayers(); toast(`${n} → ${selection.size} layer${selection.size > 1 ? 's' : ''}`); } }, n)))));
+  if (ph?.on) {
+    b.append(section('Spring', 'Stiffness = how fast it returns, Damping = how quickly the swing dies, Inertia = how strongly it reacts, Gravity = pulls the tip down, Max swing = the angle limit.',
+      slider('Stiffness', 1, 200, 1, () => ph.stiffness, (v) => all((x) => x.physics && (x.physics.stiffness = v))),
+      slider('Damping', 0, 30, 0.5, () => ph.damping, (v) => all((x) => x.physics && (x.physics.damping = v))),
+      slider('Inertia', -5, 5, 0.05, () => ph.inertia, (v) => all((x) => x.physics && (x.physics.inertia = v)), '', revBtn('Reverse the swing', () => { all((x) => x.physics && (x.physics.inertia = -x.physics.inertia)); changed(); renderPhysics(); })),
+      slider('Gravity', 0, 5, 0.05, () => ph.gravity, (v) => all((x) => x.physics && (x.physics.gravity = v))),
+      slider('Max swing', 5, 180, 1, () => ph.limit, (v) => all((x) => x.physics && (x.physics.limit = v)), '°')));
+    const par = byId(l.parent);
+    const moves = (x: Layer | null): boolean => { let q = x, g = 0; while (q && g++ < 40) { const m = q.mv; if ((m && (m.xAmp || m.yAmp || m.rotDeg || m.autoRot || m.scaleAmp || m.turnAmp || m.nodAmp)) || q.behaviors.some((bb) => bb.type === 'bounce' || bb.type === 'float' || bb.type === 'sway' || bb.type === 'move') || (q.keys && Object.values(q.keys).some((k) => k?.length))) return true; q = byId(q.parent); } return false; };
+    if (!par) b.append(h('p', { class: 'status warn' }, 'This layer has no parent, so physics has nothing to follow. Give it a parent that moves.'));
+    else if (!moves(par)) b.append(h('p', { class: 'status warn' }, `The parent "${par.name}" doesn't move yet. Give it a motion (Movement tab) or keyframes.`));
+  }
+}
+
+// ----- Bones: a 3-step workflow with visible results -----
+function boneMoves(bn: Layer) {
+  const m = bn.mv;
+  if (bn.keys && Object.values(bn.keys).some((k) => k?.length)) return 'keyframes';
+  if (m && (m.rotDeg || m.autoRot)) return 'swing';
+  if (bn.physics?.on) return 'physics';
+  return '';
+}
 function renderBones() {
   const b = bodies.bones; b.replaceChildren();
   if (!project) { b.append(h('p', { class: 'status' }, 'Import an illustration first.')); return; }
   const p = project;
   const bones = p.layers.filter(isBone);
-  b.append(h('h2', null, 'Bones'), h('p', { class: 'note' }, 'Like Spine: tap "+ Draw bone" above the stage, then drag from a joint to the tip. With a bone selected, the next one you draw becomes its child (start near its tip to connect them). Then attach layers to bones (rigid) or bind a layer as a mesh to several bones so it bends. Record off = setting up the skeleton; Record on = posing it on the timeline.'));
-  b.append(h('div', { class: 'row wrap' },
-    h('button', { class: 'btn small' + (tool === 'bone-new' ? ' primary' : ''), onclick: () => { tool = tool === 'bone-new' ? 'bone' : 'bone-new'; renderTools(); renderBones(); } }, tool === 'bone-new' ? 'Drawing bones… (tap to stop)' : '+ Draw bone'),
-    h('button', { class: 'btn small', disabled: !selected || !isBone(sel()!), onclick: () => select(null) }, 'Deselect (next bone = new root)')));
-  if (!bones.length) { b.append(h('p', { class: 'status' }, 'No bones yet.')); return; }
+  const s = sel();
+  // step 1
+  b.append(section('1 · Draw bones', 'Tap "+ Draw bone", then drag on the picture from the joint (root) to the tip. For a chain (tail, braid, arm), keep the last bone selected and start the next one at its tip: it becomes its child. Tap "Done" when finished.',
+    h('div', { class: 'row wrap' },
+      h('button', { class: 'btn small' + (tool === 'bone-new' ? ' primary' : ''), onclick: () => { tool = tool === 'bone-new' ? 'bone' : 'bone-new'; renderTools(); renderBones(); if (tool === 'bone-new') toast('Drag from the joint to the tip'); } }, tool === 'bone-new' ? 'Done drawing' : '+ Draw bone'),
+      h('button', { class: 'btn small', disabled: !s || !isBone(s), onclick: () => select(null) }, 'Deselect (next = new chain)')),
+    bones.length ? listBones(bones) : h('p', { class: 'status' }, 'No bones yet.')));
+  if (!bones.length) return;
+  // step 2: bind
+  const imgs = p.layers.filter((l) => !l.isGroup && !isBone(l));
+  if (s && isBone(s)) {
+    const chips = h('div', { class: 'chips' });
+    for (const l of imgs) {
+      const bound = !!l.skin?.includes(s.id), rigid = l.parent === s.id;
+      chips.append(h('button', { class: 'chip' + (bound || rigid ? ' on' : ''), onclick: () => {
+        if (bound) { l.skin = l.skin!.filter((x) => x !== s.id); if (!l.skin.length) l.skin = undefined; }
+        else if (rigid) l.parent = null;
+        else bindTo(l, [s.id]);
+        changed(); renderAll();
+      } }, (bound ? '〰 ' : rigid ? '📌 ' : '') + l.name));
+    }
+    b.append(section(`2 · Layers moved by "${s.name}"`, 'Tap a layer to bind it to this bone (〰 = mesh, it bends). Bind one layer to several bones of a chain and it bends smoothly between them. 📌 = attached rigidly (moves without bending). Tap again to unbind.', chips,
+      h('div', { class: 'row wrap' }, h('button', { class: 'btn small', onclick: () => autoBind() }, 'Auto-bind: layers under the bones'))));
+  } else {
+    b.append(section('2 · Bind layers', 'Select a bone (tap it on the picture or in the list above) to choose which layers it moves. Or select image layers in the list on the left and press Auto-bind: each gets bound to the bones that lie over it.',
+      h('div', { class: 'row wrap' }, h('button', { class: 'btn small', onclick: () => autoBind() }, 'Auto-bind selected layers'))));
+  }
+  // step 3: make them move
+  const chainOf = (bn: Layer): Layer[] => { const out = [bn]; let kids = bones.filter((x) => x.parent === bn.id); let g = 0; while (kids.length && g++ < 30) { out.push(kids[0]); kids = bones.filter((x) => x.parent === kids[0].id); } return out; };
+  const target = s && isBone(s) ? s : null;
+  b.append(section('3 · Make the bones move', 'Bound layers only change when their bones move. Pick a motion for the selected bone (and the bones after it in its chain), or turn on ● Record and drag a bone\'s tip at different times to pose it with keyframes. With Record off, dragging the tip edits the skeleton instead.',
+    target ? h('div', { class: 'preset-grid' },
+      h('button', { class: 'preset', onclick: () => { for (const [i, x] of chainOf(target).entries()) { x.mv = x.mv || defaultMovement(); x.mv.rotDeg = 8; x.mv.rotFreq = 1; x.mv.phase = +(i * 0.1).toFixed(2); } sim.reset(); changed(); renderAll(); toast('Wave on the chain'); } }, 'Wave (chain)'),
+      h('button', { class: 'preset', onclick: () => { target.mv = target.mv || defaultMovement(); target.mv.rotDeg = 10; target.mv.rotFreq = 1; sim.reset(); changed(); renderAll(); } }, 'Swing this bone'),
+      h('button', { class: 'preset', onclick: () => { const ch = chainOf(target); ch[0].mv = ch[0].mv || defaultMovement(); if (!ch[0].mv.rotDeg) { ch[0].mv.rotDeg = 8; ch[0].mv.rotFreq = 1; } for (const x of ch.slice(1)) x.physics = { ...defaultPhysics(), on: true }; sim.reset(); changed(); renderAll(); toast('First bone swings, the rest follow with physics'); } }, 'Swing + physics'),
+      h('button', { class: 'preset danger', onclick: () => { for (const x of chainOf(target)) { x.mv = defaultMovement(); if (x.physics) x.physics.on = false; } sim.reset(); changed(); renderAll(); } }, 'Stop')) : h('p', { class: 'status' }, 'Select a bone first.'),
+    h('div', { class: 'row wrap' }, h('button', { class: 'btn small' + (recording ? ' primary' : ''), onclick: () => { tlRec.click(); renderBones(); } }, recording ? '● Recording: drag bone tips' : '● Record a pose'))));
+  if (target) {
+    b.append(section(`Bone "${target.name}"`, null,
+      h('div', { class: 'grid2' },
+        numField('Joint X', () => target.pivot.x, (v) => { target.pivot.x = v; target.x = v; }), numField('Joint Y', () => target.pivot.y, (v) => { target.pivot.y = v; target.y = v; }),
+        numField('Angle (°)', () => ((target.angle || 0) * 180) / Math.PI, (v) => (target.angle = (v * Math.PI) / 180)), numField('Length', () => target.len || 60, (v) => (target.len = Math.max(4, v)))),
+      h('label', { class: 'field' }, 'Parent', parentSelect(target)),
+      h('div', { class: 'row wrap' }, h('button', { class: 'btn small', onclick: () => rename(target, b.querySelector(`.bone-row[data-id="${target.id}"] .t`) as HTMLElement) }, 'Rename'), h('button', { class: 'btn small danger', onclick: () => { removeNode(target); changed(); renderAll(); } }, 'Delete bone'), h('button', { class: 'btn small', onclick: () => showTab('movement') }, 'More motion settings'))));
+  }
+}
+function listBones(bones: Layer[]) {
+  const box = h('div', { class: 'layer-list' });
   const rows: Layer[] = [];
   const walk = (list: Layer[], g = 0) => { for (const x of list) { if (rows.includes(x)) continue; rows.push(x); if (g < 30) walk(bones.filter((y) => y.parent === x.id), g + 1); } };
   walk(bones.filter((y) => !y.parent || !isBone(byId(y.parent) || ({} as Layer))));
   for (const x of rows) {
-    const att = p.layers.filter((l) => l.parent === x.id && !isBone(l)).length + p.layers.filter((l) => l.skin?.includes(x.id)).length;
-    const row = h('div', { class: 'list-item layer-row' + (selected === x.id ? ' on' : ''), style: `padding-left:${6 + depthOf(x) * 14}px`, onclick: () => { if (tryPickParent(x)) return; if (selected === x.id) rename(x); else { select(x.id); tool = 'bone'; renderTools(); } } },
-      h('span', { class: 't' }, '🦴 ' + x.name), h('small', { class: 'tag' }, [x.physics?.on ? 'physics' : '', att ? `${att} attached` : '', x.keys && Object.values(x.keys).some((k) => k?.length) ? '◆' : ''].filter(Boolean).join(' ')));
-    b.append(row);
+    const att = project!.layers.filter((l) => (l.parent === x.id && !isBone(l)) || l.skin?.includes(x.id)).length;
+    const mv = boneMoves(x);
+    const row = h('div', { class: 'list-item layer-row bone-row' + (selected === x.id ? ' on' : ''), 'data-id': x.id, style: `padding-left:${6 + depthOf(x) * 14}px`, onclick: () => { select(x.id); tool = 'bone'; renderTools(); } },
+      h('span', { class: 't' }, '🦴 ' + x.name), h('small', { class: 'tag' + (mv ? '' : ' dim') }, [att ? `${att} bound` : 'nothing bound', mv || 'still'].join(' · ')));
+
+    box.append(row);
   }
-  const s = sel();
-  if (s && isBone(s)) {
-    b.append(h('h2', null, s.name),
-      h('div', { class: 'row wrap' }, h('button', { class: 'btn small', onclick: () => rename(s) }, 'Rename'), h('button', { class: 'btn small danger', onclick: () => removeNode(s) }, 'Delete bone'), h('button', { class: 'btn small', onclick: () => showTab('motion') }, 'Pose, physics & motion')),
-      h('div', { class: 'grid2', style: 'margin-top:8px' },
-        numField('Joint X', () => s.pivot.x, (v) => { s.pivot.x = v; s.x = v; }), numField('Joint Y', () => s.pivot.y, (v) => { s.pivot.y = v; s.y = v; }),
-        numField('Angle (°)', () => ((s.angle || 0) * 180) / Math.PI, (v) => (s.angle = (v * Math.PI) / 180)), numField('Length', () => s.len || 60, (v) => (s.len = Math.max(4, v)))),
-      h('label', { class: 'field', style: 'margin-top:6px' }, 'Parent', parentSelect(s)));
-    // attach layers
-    const imgs = p.layers.filter((l) => !l.isGroup && !isBone(l));
-    const attSel = h('select', null, h('option', { value: '' }, 'Attach a layer to this bone (rigid)…'), ...imgs.map((l) => h('option', { value: l.id }, l.name + (l.parent === s.id ? ' ✓' : ''))));
-    attSel.onchange = () => { const l = byId(attSel.value); if (l) { l.parent = s.id; l.skin = undefined; changed(); renderAll(); toast(`${l.name} now follows ${s.name}`); } };
-    b.append(h('h2', null, 'Attach'), attSel);
+  return box;
+}
+/** a bound layer keeps its place in the tree; the skeleton is hung on the layer's parent so it still follows (e.g. a tail on a bouncing body) */
+function bindTo(l: Layer, boneIds: string[]) {
+  const old = l.parent ? byId(l.parent) : null;
+  if (old && !isBone(old)) for (const id of boneIds) {
+    let r = byId(id), g = 0;
+    while (r && r.parent && isBone(byId(r.parent) || ({} as Layer)) && g++ < 40) r = byId(r.parent);
+    if (r && !r.parent) r.parent = old.id;
   }
+  l.skin = [...new Set([...(l.skin || []), ...boneIds])];
+  if (old && isBone(old)) l.parent = null;
 }
-function numField(label: string, get: () => number, set: (v: number) => void) {
-  const inp = h('input', { type: 'number', step: 1, value: Math.round(get() * 10) / 10 });
-  inp.oninput = () => { if (inp.value === '' || isNaN(+inp.value)) return; set(+inp.value); changed(); };
-  return h('label', { class: 'field' }, label, inp);
-}
-function parentSelect(l: Layer) {
-  const opts = parentOptions(l);
-  const s = h('select', null, h('option', { value: '', selected: !l.parent }, '— none (top level) —'),
-    ...opts.map((o) => h('option', { value: o.id, selected: o.id === l.parent }, (isBone(o) ? '🦴 ' : o.isGroup ? '▾ ' : '') + o.name)));
-  s.onchange = () => { l.parent = s.value || null; if (l.parent) l.skin = undefined; sim.reset(); changed(); renderAll(); };
-  return s;
-}
-
-let syncPivotInputs = () => {};
-function slider(label: string, min: number, max: number, step: number, get: () => number, set: (v: number) => void, unit = '') {
-  const val = h('span', { class: 'val' }, `${+get().toFixed(3)}${unit}`);
-  const r = h('input', { type: 'range', min, max, step, value: get(), oninput: () => { set(+r.value); val.textContent = `${+(+r.value).toFixed(3)}${unit}`; changed(); } });
-  return h('label', { class: 'field slider-field' }, h('span', { class: 'row' }, h('span', { class: 'grow' }, label), val), r);
-}
-(render as any).motionValues = () => {};
-function renderMotion() {
-  const b = bodies.motion; b.replaceChildren();
-  (render as any).motionValues = () => {};
-  const l = sel();
-  if (!project || !l) { b.append(h('p', { class: 'status' }, 'Select a layer or a bone first (in Layers, Bones, or by tapping it on the stage).')); return; }
-  const p = project;
-  b.append(h('h2', null, (isBone(l) ? '🦴 ' : '') + l.name));
-  b.append(h('label', { class: 'field' }, 'Parent (follows it)', parentSelect(l)),
-    h('div', { class: 'row wrap', style: 'margin-top:6px' }, h('button', { class: 'btn small', onclick: () => { showTab('layers'); startPickParent(); } }, 'Set parent by tapping'), l.parent ? h('button', { class: 'btn small', onclick: () => setParent(l, null) }, 'Unparent') : null));
-  if (!isBone(l)) {
-    b.append(h('p', { class: 'note' }, 'The anchor (yellow dot) is the point the layer rotates and bends around: the root of a hair strand, the neck of a head, the bottom of a bouncing character. Drag it on the stage or use the buttons.'));
-    const px = h('input', { type: 'number', value: Math.round(l.pivot.x), oninput: () => { l.pivot.x = +px.value; changed(); } });
-    const py = h('input', { type: 'number', value: Math.round(l.pivot.y), oninput: () => { l.pivot.y = +py.value; changed(); } });
-    syncPivotInputs = () => { px.value = String(Math.round(l.pivot.x)); py.value = String(Math.round(l.pivot.y)); };
-    const setPv = (fx: number, fy: number) => { l.pivot = { x: Math.round(l.x + l.w * fx), y: Math.round(l.y + l.h * fy) }; syncPivotInputs(); changed(); };
-    b.append(h('h2', null, 'Anchor'), h('div', { class: 'grid2' }, h('label', { class: 'field' }, 'Anchor X', px), h('label', { class: 'field' }, 'Anchor Y', py)),
-      h('div', { class: 'chips', style: 'margin-top:6px' },
-        h('button', { class: 'chip', onclick: () => setPv(0.5, 0.02) }, 'Top'), h('button', { class: 'chip', onclick: () => setPv(0.5, 0.5) }, 'Center'),
-        h('button', { class: 'chip', onclick: () => setPv(0.5, 0.98) }, 'Bottom'), h('button', { class: 'chip', onclick: () => setPv(0.02, 0.5) }, 'Left'), h('button', { class: 'chip', onclick: () => setPv(0.98, 0.5) }, 'Right')),
-      slider('Depth (for looking around)', -1, 1, 0.05, () => l.depth, (v) => (l.depth = v)));
-  } else syncPivotInputs = () => {};
-
-  // pose at the playhead (keyframes)
-  const poseBox = h('div', { class: 'grid3' });
-  const inputs: Partial<Record<Prop, HTMLInputElement>> = {};
-  for (const pr of PROPS) {
-    const inp = h('input', { type: 'number', step: pr.step, value: +propNow(l, pr.id).toFixed(3) });
-    inp.oninput = () => { if (inp.value === '' || isNaN(+inp.value)) return; setProp(l, pr.id, +inp.value); changed(); };
-    inputs[pr.id] = inp;
-    const hasKeys = !!l.keys?.[pr.id]?.length;
-    poseBox.append(h('label', { class: 'field' + (hasKeys ? ' keyed' : '') }, `${pr.label}${hasKeys ? ' ◆' : ''}`, inp));
-  }
-  (render as any).motionValues = () => { for (const pr of PROPS) { const i = inputs[pr.id]; if (i && document.activeElement !== i) i.value = String(+propNow(l, pr.id).toFixed(3)); } };
-  b.append(h('h2', null, 'Pose at playhead'), h('p', { class: 'note' }, 'Values with ◆ come from keyframes. With ● Record on, any change here or on the stage adds a keyframe at the playhead; with it off, you change the resting pose.'), poseBox,
-    h('div', { class: 'row wrap', style: 'margin-top:6px' },
-      h('button', { class: 'btn small', onclick: () => { keyAll(l); changed(); renderMotion(); } }, '◆ Key all here'),
-      h('button', { class: 'btn small danger', onclick: () => { l.keys = {}; changed(); renderMotion(); toast('Keyframes cleared'); } }, 'Clear keyframes')));
-
-  // physics
-  const ph = l.physics;
-  b.append(h('h2', null, 'Physics'), h('p', { class: 'note' }, 'With physics on, this layer or bone swings when its parent moves, then settles: hair, ears, tails, ribbons, earrings. It needs a parent that moves (keyframes, bounce, sway…). Stiffness = how fast it returns, Damping = how quickly the swing dies, Inertia = how strongly it reacts.'),
-    h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: !!ph?.on, onchange: (e: any) => { if (e.target.checked) l.physics = { ...(l.physics || defaultPhysics()), on: true }; else if (l.physics) l.physics.on = false; sim.reset(); changed(); renderMotion(); } }), 'Physics on'));
-  if (ph?.on) b.append(
-    slider('Stiffness', 1, 200, 1, () => ph.stiffness, (v) => (ph.stiffness = v)),
-    slider('Damping', 0, 30, 0.5, () => ph.damping, (v) => (ph.damping = v)),
-    slider('Inertia', 0, 5, 0.05, () => ph.inertia, (v) => (ph.inertia = v)),
-    slider('Gravity', 0, 5, 0.05, () => ph.gravity, (v) => (ph.gravity = v)),
-    slider('Max swing', 5, 180, 1, () => ph.limit, (v) => (ph.limit = v), '°'));
-
-  // mesh binding to bones (images only)
+function autoBind() {
+  const p = project!;
   const bones = p.layers.filter(isBone);
-  if (!isBone(l) && !l.isGroup && bones.length) {
-    const box = h('div', { class: 'chips' });
-    for (const bn of bones) {
-      const on = !!l.skin?.includes(bn.id);
-      box.append(h('button', { class: 'chip' + (on ? ' on' : ''), onclick: () => { const s = new Set(l.skin || []); if (on) s.delete(bn.id); else s.add(bn.id); l.skin = [...s]; if (l.skin.length) l.parent = null; changed(); renderMotion(); renderLayers(); } }, bn.name));
-    }
-    b.append(h('h2', null, 'Mesh: bend with bones'), h('p', { class: 'note' }, 'Pick two or more bones and this layer becomes a mesh that bends between them (like an arm at the elbow or a long braid). Each point follows its nearest bones. Picking bones here detaches the layer from its parent.'), box,
-      h('div', { class: 'row wrap', style: 'margin-top:6px' }, h('button', { class: 'btn small', onclick: () => {
-        // auto: bones whose segment passes over the layer
-        const hit = bones.filter((bn) => { const t2 = boneTail(bn); const inside = (q: { x: number; y: number }) => q.x >= l.x && q.x <= l.x + l.w && q.y >= l.y && q.y <= l.y + l.h; return inside(bn.pivot) || inside(t2) || inside({ x: (bn.pivot.x + t2.x) / 2, y: (bn.pivot.y + t2.y) / 2 }); });
-        if (!hit.length) { toast('No bone crosses this layer. Draw bones over it first.', true); return; }
-        l.skin = hit.map((x) => x.id); l.parent = null; changed(); renderMotion(); renderLayers(); toast(`Bound to ${hit.length} bone${hit.length > 1 ? 's' : ''}`);
-      } }, 'Auto-bind to bones over this layer'), l.skin?.length ? h('button', { class: 'btn small danger', onclick: () => { l.skin = undefined; changed(); renderMotion(); renderLayers(); } }, 'Unbind') : null));
+  const s = sel();
+  const targets = s && isBone(s) ? p.layers.filter((l) => !l.isGroup && !isBone(l)) : selLayers().filter((l) => !l.isGroup && !isBone(l));
+  let n = 0;
+  for (const l of targets) {
+    const hit = bones.filter((bn) => { const t2 = boneTail(bn); const inside = (q: { x: number; y: number }) => q.x >= l.x && q.x <= l.x + l.w && q.y >= l.y && q.y <= l.y + l.h; return inside(bn.pivot) || inside(t2) || inside({ x: (bn.pivot.x + t2.x) / 2, y: (bn.pivot.y + t2.y) / 2 }); });
+    if (!hit.length) continue;
+    l.skin = undefined; bindTo(l, hit.map((x) => x.id)); n++;
   }
-
-  // automatic motions
-  b.append(h('h2', null, 'Automatic motions'), h('p', { class: 'note' }, 'Loops by itself on top of keyframes: Rotate (swing or spin around the anchor), Move (slide a distance in a direction), Bend, Bounce… Speed is how many times it repeats per loop, so the loop stays seamless.'));
-  if (!l.behaviors.length) b.append(h('p', { class: 'status' }, 'None yet.'));
-  l.behaviors.forEach((bh, i) => b.append(behaviorCard(l, bh, i)));
-  const sel2 = h('select', null, h('option', { value: '' }, 'Add a motion…'), ...BEHAVIORS.filter((d) => !(isBone(l) && (d.type === 'bend' || d.type === 'blink' || d.type === 'talk'))).map((d) => h('option', { value: d.type }, d.label)));
-  sel2.onchange = () => { if (!sel2.value) return; l.behaviors.push(defaultBehavior(sel2.value as BehaviorType)); changed(); renderMotion(); renderLayers(); };
-  b.append(sel2);
+  if (!n) { toast(targets.length ? 'No bone lies over those layers. Draw the bones over the part first.' : 'Select image layers in the list first', true); return; }
+  changed(); renderAll();
+  const still = bones.filter((bn) => !boneMoves(bn)).length;
+  toast(`Bound ${n} layer${n > 1 ? 's' : ''}.${still ? ' Now give the bones a motion in step 3 so they move.' : ''}`);
 }
 
-function behaviorCard(l: Layer, bh: Behavior, i: number) {
-  const d = BEHAVIORS.find((x) => x.type === bh.type)!;
-  const card = h('div', { class: 'maprow' });
-  card.append(h('div', { class: 'row' }, h('strong', { class: 'grow' }, d.label), h('button', { class: 'btn small danger', onclick: () => { l.behaviors.splice(i, 1); changed(); renderMotion(); renderLayers(); } }, 'Remove')),
-    h('p', { class: 'note' }, d.help));
-  if (bh.type === 'blink') {
-    const r = h('select', { onchange: (e: any) => { bh.role = e.target.value; changed(); } },
-      ...[['squash', 'Squash this layer shut'], ['open', 'Open eye: hide while blinking'], ['closed', 'Closed eye: show only while blinking']].map(([v, t]) => h('option', { value: v, selected: bh.role === v }, t)));
-    card.append(r);
-    return card;
-  }
-  card.append(slider(bh.type === 'talk' ? 'Frames per second' : `Amount (${d.unit})`, d.amp[0], d.amp[1], d.amp[2], () => bh.amp, (v) => (bh.amp = v)));
-  if (bh.type === 'move') {
-    card.append(slider('Direction (0° right, 90° down)', 0, 359, 1, () => bh.dir ?? 90, (v) => (bh.dir = v), '°'),
-      h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: !!bh.ease, onchange: (e: any) => { bh.ease = e.target.checked ? 1 : 0; changed(); } }), 'One way, then jump back (conveyor)'));
-  }
-  if (bh.type === 'spin') card.append(h('p', { class: 'status' }, 'Positive = clockwise, negative = counter-clockwise.'));
-  if (bh.type === 'turn') card.append(h('select', { onchange: (e: any) => { bh.dir = +e.target.value; changed(); } },
-    h('option', { value: 0, selected: (bh.dir ?? 0) !== 90 }, 'Left ↔ right (Y axis)'), h('option', { value: 90, selected: bh.dir === 90 }, 'Up ↕ down (X axis)')));
-  if (bh.type !== 'talk' && bh.type !== 'look' && bh.type !== 'spin') {
-    card.append(slider('Speed (repeats per loop)', 1, 12, 1, () => bh.cycles, (v) => (bh.cycles = v)),
-      slider('Timing offset', 0, 1, 0.01, () => bh.phase, (v) => (bh.phase = v)));
-  }
-  if (bh.type === 'bend') card.append(slider('Wave from root to tip', 0, 1, 0.01, () => bh.lag ?? 0.35, (v) => (bh.lag = v)));
-  if (bh.type === 'bounce') card.append(slider('Squash & stretch', 0, 1, 0.01, () => bh.squash ?? 0.5, (v) => (bh.squash = v)));
-  return card;
-}
-
-function renderTemplate() {
-  const b = bodies.template; b.replaceChildren();
+// ----- Model: template, loop, blinking, looking, project file -----
+function renderModel() {
+  const b = bodies.model; b.replaceChildren();
   if (!project) { b.append(h('p', { class: 'status' }, 'Import an illustration first.')); return; }
   const p = project;
-  b.append(h('h2', null, 'Start from a template'), h('p', { class: 'note' }, 'A template reads your layer names and gives each part a motion. It replaces the current motions; you can fine-tune afterwards in Motion.'));
   const grid = h('div', { class: 'tpl-grid' });
-  for (const tp of TEMPLATES) grid.append(h('button', { class: 'tpl' + (p.template === tp.id ? ' on' : ''), onclick: () => { applyTemplate(p, tp.id); changed(); renderAll(); toast(`Template: ${tp.label}`); } }, h('strong', null, tp.label), h('small', null, tp.help)));
-  b.append(grid, h('div', { class: 'row', style: 'margin-top:8px' }, h('button', { class: 'btn small', onclick: showNaming }, 'Layer naming guide')));
-  b.append(h('h2', null, 'Loop'), slider('Loop length', 0.5, 10, 0.1, () => p.loop, (v) => { p.loop = v; t = t % v; }, ' s'),
-    h('p', { class: 'note' }, 'Every motion repeats a whole number of times inside the loop, so the exported GIF loops without a jump. Emotes: 1–2 s. Illustrations: 3–6 s.'),
-    slider('Blinks per loop', 0, 4, 1, () => p.blinks.length, (v) => { p.blinks = Array.from({ length: v }, (_, i) => (0.6 + i * (1 / Math.max(1, v)) + (i % 2) * 0.07) % 1); }));
+  for (const tp of TEMPLATES) grid.append(h('button', { class: 'tpl' + (p.template === tp.id ? ' on' : ''), onclick: () => { useTemplate(p, tp.id); sim.reset(); changed(); renderAll(); toast(`Template: ${tp.label}`); } }, h('strong', null, tp.label), h('small', null, tp.help)));
+  b.append(section('Start from a template', 'A template reads your layer names and gives each part a motion. It replaces the current motions; fine-tune afterwards in Movement.', grid, h('div', { class: 'row', style: 'margin-top:8px' }, h('button', { class: 'btn small', onclick: showNaming }, 'Layer naming guide'))));
+  b.append(section('Loop', 'Every motion repeats a whole number of times inside the loop, so the exported GIF loops without a jump. Emotes: 1–2 s. Illustrations: 3–6 s.',
+    slider('Loop length', 0.5, 10, 0.1, () => p.loop, (v) => { p.loop = v; t = t % v; }, 's'),
+    slider('Blinks per loop', 0, 4, 1, () => p.blinks.length, (v) => { p.blinks = Array.from({ length: v }, (_, i) => (0.6 + i * (1 / Math.max(1, v)) + (i % 2) * 0.07) % 1); })));
   const look = h('div', { class: 'chips' });
-  for (const [id, label] of [['none', 'Still'], ['wander', 'Look around'], ['pointer', 'Follow my finger']] as const) {
-    look.append(h('button', { class: 'chip' + (p.lookMode === id ? ' on' : ''), onclick: () => { p.lookMode = id; changed(); renderTemplate(); } }, label));
-  }
-  b.append(h('h2', null, 'Looking'), look, slider('Look distance', 0, 5, 0.1, () => p.lookAmount, (v) => (p.lookAmount = v), '%'),
-    h('p', { class: 'note' }, 'Layers with depth move when the character looks around: front parts more, back hair the other way. That gives a soft 3D head turn. Set depth per layer in Motion.'));
-}
-
-function renderProject() {
-  const b = bodies.project; b.replaceChildren();
-  if (!project) { b.append(h('p', { class: 'status' }, 'Import an illustration first.')); return; }
-  const p = project;
+  for (const [id, label] of [['none', 'Still'], ['wander', 'Look around'], ['pointer', 'Follow my finger']] as const) look.append(h('button', { class: 'chip' + (p.lookMode === id ? ' on' : ''), onclick: () => { p.lookMode = id; changed(); renderModel(); } }, label));
+  b.append(section('Looking', 'Layers with Depth (Properties) move when the character looks around: front parts more, back hair the other way, for a soft 3D head turn.', look, slider('Look distance', 0, 5, 0.1, () => p.lookAmount, (v) => (p.lookAmount = v), '%')));
   const name = h('input', { type: 'text', value: p.name, oninput: () => { p.name = name.value; nameLbl.textContent = p.name; changed(); } });
-  b.append(h('h2', null, 'Project'), h('label', { class: 'field' }, 'Name', name),
-    h('div', { class: 'status' }, `${p.width} × ${p.height} px · ${p.layers.filter((l) => !l.isGroup).length} layers`),
-    h('p', { class: 'note' }, 'Projects save themselves on this device. Download a .rigdesk file to keep a copy or open it on another device.'),
+  b.append(section('Project', 'Projects save themselves on this device. Download a .rigdesk file to keep a copy or to open it on another device.',
+    h('label', { class: 'field' }, 'Name', name),
+    h('div', { class: 'status' }, `${p.width} × ${p.height} px · ${p.layers.filter((l) => !l.isGroup && !isBone(l)).length} layers`),
     h('div', { class: 'row wrap' },
       h('button', { class: 'btn primary', onclick: async () => download(await projectZip(), `${safeName(p.name)}.rigdesk.zip`) }, 'Download project'),
       h('button', { class: 'btn', onclick: async () => share(await projectZip(), `${safeName(p.name)}.rigdesk.zip`) }, 'Share'),
       h('button', { class: 'btn', onclick: pickImport }, 'Import another'),
-      h('button', { class: 'btn danger', onclick: async () => { try { await dbDo('readwrite', (s) => s.delete(projectId)); } catch { /* */ } project = null; renderer.clear(); renderAll(); nameLbl.textContent = 'No illustration open'; showStart(); } }, 'Close & remove from device')));
+      h('button', { class: 'btn danger', onclick: async () => { try { await dbDo('readwrite', (s) => s.delete(projectId)); } catch { /* */ } project = null; selection.clear(); selected = null; renderer.clear(); renderAll(); nameLbl.textContent = 'No illustration open'; showStart(); } }, 'Close & remove from device'))));
 }
 
 // ---------- export ----------
@@ -1211,4 +1506,4 @@ async function runExport(prog: HTMLElement, status: HTMLElement, result: HTMLEle
 // ---------- start ----------
 renderAll();
 showStart();
-(window as any).__anim = { get project() { return project; }, get view() { return view; }, get t() { return t; }, importFiles, evaluate, select, showTab, setTool: (x: typeof tool) => { tool = x; renderTools(); }, setRec: (v: boolean) => { if (recording !== v) tlRec.click(); }, pause: () => { playing = false; } };
+(window as any).__anim = { get project() { return project; }, get selection() { return [...selection]; }, pasteMotion, copyMotion, groupIntoFolder, setParentMany, byId, get view() { return view; }, get t() { return t; }, importFiles, evaluate, select, showTab, setTool: (x: typeof tool) => { tool = x; renderTools(); }, setRec: (v: boolean) => { if (recording !== v) tlRec.click(); }, pause: () => { playing = false; } };

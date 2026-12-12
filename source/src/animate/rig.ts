@@ -47,8 +47,67 @@ export interface Layer {
   keys?: Partial<Record<Prop, Key[]>>;
   physics?: Physics;
   skin?: string[];  // bone ids this layer's mesh is bound to
+  mv?: Movement;
+  z?: number;               // Z Order, relative to the parent (like Remix)
+  clipChildren?: boolean;   // children only show where this layer has paint
+  flipX?: boolean; flipY?: boolean;
+  collapsed?: boolean;      // folded in the layer tree
 }
 export const isBone = (l: Layer) => l.kind === 'bone';
+
+/** PNGTuber Remix style movement (sine waves). Freq = repeats per loop so loops stay seamless. */
+export interface Movement {
+  xAmp: number; xFreq: number; yAmp: number; yFreq: number;     // px
+  rotDeg: number; rotFreq: number; rotMin: number; rotMax: number; // degrees
+  autoRot: boolean; rotSpeed: number;                             // turns per loop (− = counter-clockwise)
+  scaleAmp: number; scaleFreq: number;                            // %
+  turnAmp: number; turnFreq: number; nodAmp: number; nodFreq: number; // 3D, degrees
+  stretch: number;   // squash & stretch with the up/down motion
+  drag: number;      // 0 = none; higher = position lags behind (weight)
+  phase: number;     // 0..1 timing offset
+}
+export const defaultMovement = (): Movement => ({ xAmp: 0, xFreq: 1, yAmp: 0, yFreq: 1, rotDeg: 0, rotFreq: 1, rotMin: -180, rotMax: 180, autoRot: false, rotSpeed: 1, scaleAmp: 0, scaleFreq: 1, turnAmp: 0, turnFreq: 1, nodAmp: 0, nodFreq: 1, stretch: 0, drag: 0, phase: 0 });
+
+/** Move old-style behaviours (sway, spin, move, float) into the Remix-style movement block. */
+export function migrateLayer(l: Layer, p: Project) {
+  l.mv = l.mv || defaultMovement();
+  const keep: Behavior[] = [];
+  for (const b of l.behaviors) {
+    if (b.type === 'sway') { l.mv.rotDeg = b.amp; l.mv.rotFreq = b.cycles; l.mv.phase = b.phase; }
+    else if (b.type === 'spin') { l.mv.autoRot = true; l.mv.rotSpeed = b.amp || 1; }
+    else if (b.type === 'float') { l.mv.yAmp = -(b.amp / 100) * p.height; l.mv.yFreq = b.cycles; l.mv.phase = b.phase; }
+    else if (b.type === 'move') { const d = ((b.dir ?? 90) * Math.PI) / 180, dist = (b.amp / 100) * Math.max(p.width, p.height); l.mv.xAmp = Math.round(Math.cos(d) * dist); l.mv.yAmp = Math.round(Math.sin(d) * dist); l.mv.xFreq = l.mv.yFreq = b.cycles; l.mv.phase = b.phase; }
+    else if (b.type === 'turn') { if ((b.dir ?? 0) === 90) { l.mv.nodAmp = b.amp; l.mv.nodFreq = b.cycles; } else { l.mv.turnAmp = b.amp; l.mv.turnFreq = b.cycles; } }
+    else keep.push(b);
+  }
+  l.behaviors = keep;
+  if (l.z === undefined) l.z = 0;
+}
+
+/** Drawing order like Remix/Godot: parent first, then its children (bottom to top), then Z Order (relative to the parent) wins. */
+export function drawOrder(p: Project): { l: Layer; clipBy: string | null }[] {
+  const kids = new Map<string | null, Layer[]>();
+  const ids = new Set(p.layers.map((l) => l.id));
+  for (const l of p.layers) { const k = l.parent && ids.has(l.parent) ? l.parent : null; if (!kids.has(k)) kids.set(k, []); kids.get(k)!.push(l); }
+  const out: { l: Layer; z: number; seq: number; clipBy: string | null }[] = [];
+  let seq = 0;
+  const visit = (l: Layer, zsum: number, clipBy: string | null, depth: number) => {
+    const z = zsum + (l.z || 0);
+    out.push({ l, z: clipBy ? Number.NaN : z, seq: seq++, clipBy });
+    const cb = clipBy || (l.clipChildren && !l.isGroup && !isBone(l) ? l.id : null);
+    if (depth < 40) for (const c of kids.get(l.id) || []) visit(c, z, cb, depth + 1);
+  };
+  for (const r of kids.get(null) || []) visit(r, 0, null, 0);
+  // clipped subtrees stay right after their clipping parent
+  const head = out.filter((e) => !e.clipBy);
+  head.sort((a, b) => a.z - b.z || a.seq - b.seq);
+  const res: { l: Layer; clipBy: string | null }[] = [];
+  for (const e of head) {
+    res.push({ l: e.l, clipBy: null });
+    if (e.l.clipChildren) for (const c of out.filter((x) => x.clipBy === e.l.id).sort((a, b) => ((a.l.z || 0) - (b.l.z || 0)) || a.seq - b.seq)) res.push({ l: c.l, clipBy: e.l.id });
+  }
+  return res;
+}
 
 export interface Project {
   version: 1;
@@ -275,6 +334,29 @@ export function evaluate(p: Project, t: number, pointer = { x: 0, y: 0 }, sim?: 
     }
     if (l.base) { ry += (((l.base as any).ry || 0) * Math.PI) / 180; rx += (((l.base as any).rx || 0) * Math.PI) / 180; }
     tx += look.x * l.depth * lookPx; ty += -look.y * l.depth * lookPx * 0.6;
+    const mv = l.mv;
+    if (mv) {
+      const ph = mv.phase;
+      const S = (freq: number) => Math.sin(TAU * (freq * f + ph));
+      tx += mv.xAmp * S(mv.xFreq);
+      const yw = S(mv.yFreq);
+      ty += mv.yAmp * yw;
+      let r = mv.rotDeg * S(mv.rotFreq);
+      if (!mv.autoRot) r = Math.max(mv.rotMin, Math.min(mv.rotMax, r));
+      else r += 360 * mv.rotSpeed * f;
+      rot += (r * Math.PI) / 180;
+      if (mv.scaleAmp) { const k = 1 + (mv.scaleAmp / 100) * S(mv.scaleFreq); sx *= k; sy *= k; }
+      if (mv.turnAmp) ry += (mv.turnAmp * Math.PI / 180) * S(mv.turnFreq);
+      if (mv.nodAmp) rx += (mv.nodAmp * Math.PI / 180) * S(mv.nodFreq);
+      if (mv.stretch && mv.yAmp) {
+        // squash when moving fast up/down (velocity of the Y wave)
+        const v = Math.cos(TAU * (mv.yFreq * f + ph)) * Math.sign(mv.yAmp);
+        const k = 1 + (mv.stretch / 100) * v;
+        sy *= k; sx /= Math.sqrt(Math.max(0.2, k));
+      }
+    }
+    if (l.flipX) sx = -sx;
+    if (l.flipY) sy = -sy;
     for (const b of l.behaviors) {
       const w = Math.sin(TAU * (b.cycles * f + b.phase));
       switch (b.type) {
@@ -370,6 +452,16 @@ export function evaluate(p: Project, t: number, pointer = { x: 0, y: 0 }, sim?: 
     const me = local(l, extra, (par && turnW.get(par.id)) || { y: 0, x: 0 });
     turnW.set(l.id, me.turn);
     let m = mul(pw.m, me.m), a = me.a * pw.a;
+    // Drag (Remix): the layer's position trails behind where it should be, like it has weight
+    const drag = l.mv?.drag || 0;
+    if (drag > 0 && sim) {
+      const target = apply(m, l.pivot.x, l.pivot.y);
+      const key = l.id + ':drag';
+      let st = sim.st.get(key);
+      if (!st) { st = { phi: 0, om: 0, ax: target.x, ay: target.y, vx: 0, vy: 0, ang: 0, angV: 0, init: true }; sim.st.set(key, st); }
+      if (dt > 0) { const k = 1 - Math.exp((-dt * 14) / drag); st.ax += (target.x - st.ax) * k; st.ay += (target.y - st.ay) * k; }
+      m = [m[0], m[1], m[2], m[3], m[4] + st.ax - target.x, m[5] + st.ay - target.y];
+    }
     if (par) {
       const talk = par.behaviors.find((b) => b.type === 'talk');
       if (talk) {

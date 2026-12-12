@@ -283,3 +283,7 @@ section.insp h3 { font-size: 13px; text-align: center; color: var(--ink); margin
 .copy-bar { padding-bottom: 6px; }
 .maprow .mini { min-height: 28px; }
 #panel .grid2 { gap: 6px; }
+
+body.full .hud-top { display: none !important; }
+body.full .hud { opacity: .35; transition: opacity .2s; }
+body.full .hud:hover, body.full .hud:focus-within { opacity: 1; }

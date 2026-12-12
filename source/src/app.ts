@@ -307,7 +307,7 @@ function seekVideo(v: HTMLVideoElement, t: number): Promise<void> {
 // ---------- full view ----------
 function setFull(on: boolean) {
   document.body.classList.toggle('full', on);
-  $('#hudFull').textContent = on ? 'Show menus' : 'Full view';
+  $('#hudFull').textContent = on ? 'Exit preview' : 'Preview';
 }
 $('#hudFull').onclick = () => setFull(!document.body.classList.contains('full'));
 window.addEventListener('keydown', (e) => { if (e.key === 'Escape' && document.body.classList.contains('full')) setFull(false); });

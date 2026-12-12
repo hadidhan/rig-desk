@@ -68,7 +68,7 @@ const overlay = h('canvas', { id: 'animOverlay' });
 const stage = h('section', { id: 'stage', class: 'bg-checker' }, canvas, overlay);
 const empty = h('div', { id: 'empty' });
 stage.append(empty);
-const fullBtn = h('button', { class: 'hbtn' }, 'Full view');
+const fullBtn = h('button', { class: 'hbtn', title: 'Clean preview: hides menus, bones, handles and hints (good for screen recording)' }, 'Preview');
 const bgBtn = h('button', { class: 'hbtn' }, 'BG');
 const toolChip = h('div', { class: 'toolchips' });
 stage.append(h('div', { class: 'hud hud-top' }, toolChip), h('div', { class: 'hud' }, h('button', { class: 'hbtn', onclick: () => fit() }, 'Fit'), bgBtn, fullBtn));
@@ -141,7 +141,8 @@ const view = { ox: 0, oy: 0, scale: 1 };
 const BGS = ['bg-checker', 'bg-white', 'bg-black', 'bg-green'];
 let bgI = 0;
 bgBtn.onclick = () => { stage.classList.remove(BGS[bgI]); bgI = (bgI + 1) % BGS.length; stage.classList.add(BGS[bgI]); };
-fullBtn.onclick = () => { const on = document.body.classList.toggle('full'); fullBtn.textContent = on ? 'Show menus' : 'Full view'; };
+const previewing = () => document.body.classList.contains('full');
+fullBtn.onclick = () => { const on = document.body.classList.toggle('full'); fullBtn.textContent = on ? 'Exit preview' : 'Preview'; if (on) { pickParentFor = null; if (tool === 'bone-new') tool = 'bone'; } requestAnimationFrame(() => requestAnimationFrame(() => { resize(); fit(); })); };
 function togglePlay() { playing = !playing; tlPlay.textContent = playing ? 'Pause' : 'Play'; }
 tlPlay.onclick = togglePlay;
 tlRec.onclick = () => { recording = !recording; tlRec.classList.toggle('on', recording); toast(recording ? 'Record on: moving or rotating on the stage adds keyframes' : 'Record off: moving or rotating changes the resting pose'); };
@@ -447,7 +448,7 @@ function drawOverlay() {
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.clearRect(0, 0, overlay.width, overlay.height);
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  if (!project || !pose) return;
+  if (!project || !pose || previewing()) return;
   const a = toScreen(0, 0), b = toScreen(project.width, project.height);
   ctx.strokeStyle = 'rgba(255,255,255,.18)'; ctx.lineWidth = 1; ctx.setLineDash([4, 4]); ctx.strokeRect(a.x, a.y, b.x - a.x, b.y - a.y); ctx.setLineDash([]);
   // bones
@@ -599,6 +600,7 @@ stage.addEventListener('pointerdown', (e) => {
   pts.set(e.pointerId, p);
   if (pts.size === 2) { const [a, b] = [...pts.values()]; pinch = { d: Math.hypot(a.x - b.x, a.y - b.y), cx: (a.x + b.x) / 2, cy: (a.y + b.y) / 2 }; wasPinch = true; act = null; newBone = null; dragging = false; return; }
   if (!project || e.button !== 0) return;
+  if (previewing()) { setPointer(p); return; } // preview: only follow the finger, no editing
   const l = sel();
   const c = toCanvas(p.x, p.y);
   if (tool === 'bone-new') {

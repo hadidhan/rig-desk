@@ -310,7 +310,23 @@ export class Sim {
 
 const angOf = (m: Mat) => Math.atan2(m[1], m[0]);
 
-export function evaluate(p: Project, t: number, pointer = { x: 0, y: 0 }, sim?: Sim, dt = 0): Pose {
+/** M = T(t) * T(P) * R * S * T(-P). Bones scale along their own direction (like Spine). */
+function localMatrix(l: Layer, rot: number, sx: number, sy: number, tx: number, ty: number): Mat {
+  const c = Math.cos(rot), s = Math.sin(rot), px = l.pivot.x, py = l.pivot.y;
+  let a = sx, b = 0, cc = 0, d = sy;
+  if (l.kind === 'bone' && (sx !== 1 || sy !== 1)) {
+    const ca = Math.cos(l.angle || 0), sa = Math.sin(l.angle || 0);
+    a = ca * ca * sx + sa * sa * sy; d = sa * sa * sx + ca * ca * sy; b = cc = ca * sa * (sx - sy);
+  }
+  // R * [a cc; b d]  (column-major Mat: [m00, m10, m01, m11, tx, ty])
+  const m: Mat = [c * a - s * b, s * a + c * b, c * cc - s * d, s * cc + c * d, 0, 0];
+  m[4] = px + tx - (m[0] * px + m[2] * py);
+  m[5] = py + ty - (m[1] * px + m[3] * py);
+  return m;
+}
+/** setup: show the rest pose only (Spine "Setup" mode): no keys, motions, physics or looking */
+export function evaluate(p: Project, t: number, pointer = { x: 0, y: 0 }, sim?: Sim, dt = 0, opts?: { setup?: boolean }): Pose {
+  const setup = !!opts?.setup;
   const world = new Map<string, Mat>();
   const alpha = new Map<string, number>();
   const bend: Pose['bend'] = new Map();
@@ -324,6 +340,11 @@ export function evaluate(p: Project, t: number, pointer = { x: 0, y: 0 }, sim?: 
     let rot = extraRot, sx = 1, sy = 1, tx = 0, ty = 0, a = l.opacity * (l.visible ? 1 : 0);
     let ry = 0, rx = 0;
     if (l.base) { tx += l.base.x; ty += l.base.y; rot += (l.base.rot * Math.PI) / 180; sx *= l.base.sx; sy *= l.base.sy; }
+    if (setup) {
+      if (l.flipX) sx = -sx;
+      if (l.flipY) sy = -sy;
+      return { m: localMatrix(l, rot, sx, sy, tx, ty), a, turn: { y: 0, x: 0 } };
+    }
     if (l.keys) {
       tx += sampleKeys(l.keys.x, t, p.loop, 0); ty += sampleKeys(l.keys.y, t, p.loop, 0);
       rot += (sampleKeys(l.keys.rot, t, p.loop, 0) * Math.PI) / 180;
@@ -405,12 +426,7 @@ export function evaluate(p: Project, t: number, pointer = { x: 0, y: 0 }, sim?: 
     const shift = (p.width * 0.08);
     if (inherited.y) tx += Math.sin(inherited.y) * l.depth * shift;
     if (inherited.x) ty += -Math.sin(inherited.x) * l.depth * shift;
-    // M = T(t) * T(P) * R * S * T(-P)
-    const c = Math.cos(rot), s = Math.sin(rot), px = l.pivot.x, py = l.pivot.y;
-    const m: Mat = [c * sx, s * sx, -s * sy, c * sy, 0, 0];
-    m[4] = px + tx - (m[0] * px + m[2] * py);
-    m[5] = py + ty - (m[1] * px + m[3] * py);
-    return { m, a, turn: { y: inherited.y + ry, x: inherited.x + rx } };
+    return { m: localMatrix(l, rot, sx, sy, tx, ty), a, turn: { y: inherited.y + ry, x: inherited.x + rx } };
   };
   const visit = (l: Layer, guard = 0): { m: Mat; a: number } => {
     const got = world.get(l.id);
@@ -420,7 +436,7 @@ export function evaluate(p: Project, t: number, pointer = { x: 0, y: 0 }, sim?: 
     if (par && guard < 64) pw = visit(par, guard + 1);
     // physics: the node lags behind its parent's motion like a spring-pendulum
     let extra = 0;
-    if (l.physics?.on && sim) {
+    if (l.physics?.on && sim && !setup) {
       const ph = l.physics;
       const anchor = apply(pw.m, l.pivot.x, l.pivot.y);
       let s0 = sim.st.get(l.id);

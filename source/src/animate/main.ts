@@ -86,20 +86,25 @@ const timeline = h('div', { id: 'timeline' }, h('div', { class: 'tl-bar' }, tlPl
 // right: inspector with Remix-style tabs; left: the layer tree (always visible)
 const tabs = h('nav', { class: 'tabs' });
 const bodies: Record<string, HTMLElement> = {};
-const TABS: [string, string][] = [['properties', 'Properties'], ['movement', 'Movement'], ['physics', 'Physics'], ['bones', 'Bones'], ['model', 'Model'], ['export', 'Export']];
-for (const [id, label] of TABS) {
-  tabs.append(h('button', { 'data-tab': id, class: id === 'properties' ? 'on' : '', onclick: () => showTab(id) }, label));
-  bodies[id] = h('div', { class: 'tab-body', hidden: id !== 'properties' });
+const REMIX_TABS: [string, string][] = [['properties', 'Properties'], ['movement', 'Movement'], ['physics', 'Physics'], ['model', 'Model'], ['export', 'Export']];
+const SPINE_TABS: [string, string][] = [['bone', 'Transform'], ['bind', 'Rig'], ['physics', 'Physics'], ['model', 'Model'], ['export', 'Export']];
+const TABS: [string, string][] = [['properties', 'Properties'], ['movement', 'Movement'], ['bone', 'Transform'], ['bind', 'Rig'], ['physics', 'Physics'], ['model', 'Model'], ['export', 'Export']];
+for (const [id] of TABS) bodies[id] = h('div', { class: 'tab-body', hidden: id !== 'properties' });
+function buildTabs() {
+  tabs.replaceChildren(...(editor === 'spine' ? SPINE_TABS : REMIX_TABS).map(([id, label]) => h('button', { 'data-tab': id, class: id === activeTab ? 'on' : '', onclick: () => showTab(id) }, label)));
 }
 bodies.layers = h('div', { class: 'tab-body layers-body' });
 const panel = h('aside', { id: 'panel' }, tabs, ...TABS.map(([id]) => bodies[id]));
 const layersPanel = h('aside', { id: 'layersPanel' }, bodies.layers);
 const nameLbl = h('div', { class: 'model-name' }, 'No illustration open');
+const modeSeg = h('div', { class: 'mode-seg', role: 'group', 'aria-label': 'Editor mode' },
+  h('button', { 'data-m': 'remix', class: 'on', title: 'PNGTuber Remix style: layers, Movement, Physics', onclick: () => switchEditor('remix') }, 'Remix'),
+  h('button', { 'data-m': 'spine', title: 'Spine style: skeleton, Setup / Animate, keys per bone', onclick: () => switchEditor('spine') }, 'Spine'));
 const undoBtn = h('button', { class: 'btn', title: 'Undo (Ctrl+Z)', disabled: true }, 'Undo');
 const header = h('header', { class: 'top' },
   h('button', { class: 'btn', onclick: () => { location.hash = ''; location.reload(); } }, 'Home'),
   h('div', { class: 'brand' }, h('img', { src: 'icon.svg', alt: '', width: 26, height: 26 }), h('span', null, 'Animate')),
-  nameLbl,
+  nameLbl, modeSeg,
   h('div', { class: 'top-actions' }, undoBtn, h('button', { class: 'btn primary', onclick: () => pickImport() }, 'Import'), h('button', { class: 'btn', onclick: () => showTab('export') }, 'Export')));
 const work = h('div', { class: 'work' }, stage, timeline);
 root.append(header, h('main', { class: 'anim-main' }, layersPanel, work, panel));
@@ -108,10 +113,13 @@ let activeTab = 'properties';
 function showTab(id: string) {
   if (id === 'layers' || id === 'motion') id = id === 'motion' ? 'movement' : 'properties';
   if (id === 'template' || id === 'project') id = 'model';
+  if (id === 'bones') id = 'bind';
+  const allowed = (editor === 'spine' ? SPINE_TABS : REMIX_TABS).map(([k]) => k);
+  if (!allowed.includes(id)) id = editor === 'spine' ? (id === 'properties' ? 'bone' : id === 'movement' ? 'bind' : 'bone') : (id === 'bone' ? 'properties' : 'movement');
   activeTab = id;
   tabs.querySelectorAll('button').forEach((b) => b.classList.toggle('on', (b as HTMLElement).dataset.tab === id));
   for (const [k] of TABS) bodies[k].hidden = k !== id;
-  if (id === 'bones') { if (tool === 'layer') tool = 'bone'; }
+  if (editor === 'spine') tool = sTool === 'create' ? 'bone-new' : 'bone';
   else tool = 'layer';
   renderTools();
   render[id]?.();
@@ -135,6 +143,9 @@ try { renderer = new AnimRenderer(canvas); } catch (e: any) { toast(e.message, t
 let playing = true, t = 0, last = performance.now();
 let recording = false;
 let tool: 'layer' | 'bone' | 'bone-new' = 'layer';
+let editor: 'remix' | 'spine' = 'remix';
+let phase: 'setup' | 'animate' = 'animate';
+let sTool: 'rotate' | 'translate' | 'scale' | 'create' = 'rotate';
 const sim = new Sim();
 const pointer = { x: 0, y: 0 };
 const view = { ox: 0, oy: 0, scale: 1 };
@@ -145,9 +156,10 @@ const previewing = () => document.body.classList.contains('full');
 fullBtn.onclick = () => { const on = document.body.classList.toggle('full'); fullBtn.textContent = on ? 'Exit preview' : 'Preview'; if (on) { pickParentFor = null; if (tool === 'bone-new') tool = 'bone'; } requestAnimationFrame(() => requestAnimationFrame(() => { resize(); fit(); })); };
 function togglePlay() { playing = !playing; tlPlay.textContent = playing ? 'Pause' : 'Play'; }
 tlPlay.onclick = togglePlay;
-tlRec.onclick = () => { recording = !recording; tlRec.classList.toggle('on', recording); toast(recording ? 'Record on: moving or rotating on the stage adds keyframes' : 'Record off: moving or rotating changes the resting pose'); };
-tlKey.onclick = () => { const l = sel(); if (!l || !project) { toast('Select a layer or bone first'); return; } keyAll(l); changed(); };
+tlRec.onclick = () => { if (editor === 'spine') { setPhase(phase === 'animate' ? 'setup' : 'animate'); return; } recording = !recording; tlRec.classList.toggle('on', recording); toast(recording ? 'Record on: moving or rotating on the stage adds keyframes' : 'Record off: moving or rotating changes the resting pose'); };
+tlKey.onclick = () => { const l = sel(); if (!l || !project) { toast('Select a layer or bone first'); return; } if (isSetup()) { toast('Switch to ANIMATE to add keys'); return; } if (editor === 'spine') { for (const pr of PROPS) keyAbs(l, pr.id, snapT(t), propNow(l, pr.id)); toast(`Key at frame ${Math.round(t * FPS)}`); } else keyAll(l); changed(); renderAll(); };
 tlDel.onclick = () => {
+  if (editor === 'spine') { dsDeleteKey(); return; }
   const l = sel();
   if (!l || !selKey || !l.keys?.[selKey.prop]) { toast('Tap a keyframe diamond first'); return; }
   const arr = l.keys[selKey.prop]!;
@@ -155,34 +167,45 @@ tlDel.onclick = () => {
   if (i >= 0) arr.splice(i, 1);
   selKey = null; changed();
 };
-tlEase.onchange = () => { const l = sel(); const k = selKey && l?.keys?.[selKey.prop]?.find((x) => Math.abs(x.t - selKey!.t) < 1e-3); if (k) { k.ease = tlEase.value as Key['ease']; changed(); } };
+tlEase.onchange = () => { if (editor === 'spine') { dsSetEase(tlEase.value as Key['ease']); return; } const l = sel(); const k = selKey && l?.keys?.[selKey.prop]?.find((x) => Math.abs(x.t - selKey!.t) < 1e-3); if (k) { k.ease = tlEase.value as Key['ease']; changed(); } };
 const sel = () => project?.layers.find((x) => x.id === selected) || null;
 
 /** Current value of a property at the playhead (keys or resting pose). */
+const isMul = (prop: Prop) => prop === 'sx' || prop === 'sy' || prop === 'op';
+function restOf(l: Layer, prop: Prop): number {
+  if (prop === 'op') return l.opacity;
+  const b = l.base as any;
+  const v = b ? b[prop] : undefined;
+  return v ?? (prop === 'sx' || prop === 'sy' ? 1 : 0);
+}
 function propNow(l: Layer, prop: Prop): number {
   const keys = l.keys?.[prop];
-  if (keys?.length) return sampleKeys(keys, t, project!.loop, PROPS.find((p) => p.id === prop)!.def);
-  if (prop === 'op') return 1;
-  const b = l.base;
-  if (!b) return prop === 'sx' || prop === 'sy' ? 1 : 0;
-  return (b as any)[prop];
+  const rest = restOf(l, prop);
+  if (!keys?.length) return rest;
+  const k = sampleKeys(keys, t, project!.loop, PROPS.find((p) => p.id === prop)!.def);
+  return isMul(prop) ? rest * k : rest + k;
+}
+/** keys are stored on top of the rest pose (added, or multiplied for scale/opacity); this takes the value you see */
+function keyAbs(l: Layer, prop: Prop, tt: number, v: number) {
+  const rest = restOf(l, prop);
+  setKey(l, prop, tt, isMul(prop) ? v / (Math.abs(rest) > 1e-6 ? rest : 1) : v - rest);
 }
 /** Set a property: as a keyframe when recording (or when it already has keys), otherwise as the resting pose. */
 function setProp(l: Layer, prop: Prop, v: number) {
-  if (recording || l.keys?.[prop]?.length) { setKey(l, prop, +t.toFixed(3), v); selKey = { prop, t: +t.toFixed(3) }; return; }
+  if (recording || l.keys?.[prop]?.length) { keyAbs(l, prop, +t.toFixed(3), v); selKey = { prop, t: +t.toFixed(3) }; return; }
   if (prop === 'op') { l.opacity = v; return; }
   l.base = l.base || { x: 0, y: 0, rot: 0, sx: 1, sy: 1 };
   (l.base as any)[prop] = v;
 }
-function keyAll(l: Layer) { for (const p of PROPS) setKey(l, p.id, +t.toFixed(3), propNow(l, p.id)); toast(`Keyframe at ${t.toFixed(2)} s`); }
+function keyAll(l: Layer) { for (const p of PROPS) keyAbs(l, p.id, +t.toFixed(3), propNow(l, p.id)); toast(`Keyframe at ${t.toFixed(2)} s`); }
 
 // ---------- undo ----------
 const undoStack: string[] = [];
 let lastSnap = '';
-let snapT = 0;
+let snapTimer = 0;
 function snapshotSoon() {
-  clearTimeout(snapT);
-  snapT = window.setTimeout(() => {
+  clearTimeout(snapTimer);
+  snapTimer = window.setTimeout(() => {
     if (!project) return;
     const cur = JSON.stringify(project);
     if (lastSnap && cur !== lastSnap) { undoStack.push(lastSnap); if (undoStack.length > 60) undoStack.shift(); }
@@ -192,7 +215,7 @@ function snapshotSoon() {
 }
 function undo() {
   if (!project || !undoStack.length) return;
-  clearTimeout(snapT);
+  clearTimeout(snapTimer);
   const prev = undoStack.pop()!;
   project = JSON.parse(prev);
   lastSnap = prev;
@@ -209,6 +232,10 @@ window.addEventListener('keydown', (e) => {
   if ((e.ctrlKey || e.metaKey) && k === 'z') { e.preventDefault(); undo(); return; }
   if ((e.ctrlKey || e.metaKey) && k === 'c' && project && sel()) { e.preventDefault(); copyMotion(); return; }
   if ((e.ctrlKey || e.metaKey) && k === 'v' && project && clip) { e.preventDefault(); pasteMotion(false); return; }
+  if (editor === 'spine' && project && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    const m: Record<string, typeof sTool> = { r: 'rotate', t: 'translate', s: 'scale', c: 'create' };
+    if (m[k]) { setSTool(m[k]); renderTree(); return; }
+  }
   if (e.code === 'Space' && project) { e.preventDefault(); (document.activeElement as HTMLElement | null)?.blur?.(); togglePlay(); }
 });
 
@@ -306,6 +333,7 @@ function useTemplate(p: Project, id: string) {
 }
 async function loadProject(p: Project, files: Record<string, Blob>, id: string) {
   for (const l of p.layers) migrateLayer(l, p);
+  setTimeout(() => switchEditor((p as any).editor === 'spine' ? 'spine' : 'remix'), 0);
   renderer.clear();
   for (const l of p.layers) if (!l.isGroup && files[l.id]) await renderer.setImage(l.id, files[l.id]);
   project = p; blobs = files; projectId = id; selected = null; selection.clear(); t = 0; selKey = null;
@@ -415,9 +443,10 @@ function frame(now: number) {
   requestAnimationFrame(frame);
   const dt = Math.min(0.1, (now - last) / 1000); last = now;
   if (!project || exporting) return;
-  const advance = playing && !dragging;
+  const setupNow = isSetup();
+  const advance = playing && !dragging && !setupNow;
   if (advance) t = (t + dt) % project.loop;
-  pose = evaluate(project, t, pointer, sim, advance ? dt : 0);
+  pose = evaluate(project, t, pointer, sim, advance ? dt : 0, { setup: setupNow });
   const W = stage.clientWidth, H = stage.clientHeight;
   renderer.draw(project, pose, { sx: (2 * view.scale) / W, sy: (-2 * view.scale) / H, ox: (2 * view.ox) / W - 1, oy: 1 - (2 * view.oy) / H });
   drawOverlay();
@@ -546,6 +575,7 @@ function tlRowH() { return Math.max(12, (tlCanvas.clientHeight - TL.ruler) / PRO
 function tlX(tt: number) { return TL.label + (tt / project!.loop) * (tlCanvas.clientWidth - TL.label - 10); }
 function tlT(x: number) { return Math.max(0, Math.min(project!.loop, ((x - TL.label) / (tlCanvas.clientWidth - TL.label - 10)) * project!.loop)); }
 function drawTimeline() {
+  if (editor === 'spine') { drawDopesheet(); return; }
   const c = tlCanvas, ctx = c.getContext('2d')!;
   const dpr = c.width / Math.max(1, c.clientWidth);
   ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, c.width, c.height); ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -576,6 +606,7 @@ let tlDrag: { mode: 'scrub' | 'key'; prop?: Prop; key?: Key } | null = null;
 tlCanvas.addEventListener('pointerdown', (e) => {
   if (!project) return;
   tlCanvas.setPointerCapture(e.pointerId);
+  if (editor === 'spine') { dsDown(e); return; }
   const r = tlCanvas.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
   const l = sel();
   const row = Math.floor((y - TL.ruler) / tlRowH());
@@ -587,6 +618,7 @@ tlCanvas.addEventListener('pointerdown', (e) => {
   if (x > TL.label) { t = tlT(x); playing = false; tlPlay.textContent = 'Play'; tlDrag = { mode: 'scrub' }; }
 });
 tlCanvas.addEventListener('pointermove', (e) => {
+  if (editor === 'spine') { dsMove(e); return; }
   if (!tlDrag || !project) return;
   const r = tlCanvas.getBoundingClientRect(), x = e.clientX - r.left;
   const nt = +(Math.round(tlT(x) * 24) / 24).toFixed(3); // snap to 1/24 s
@@ -596,13 +628,14 @@ tlCanvas.addEventListener('pointermove', (e) => {
     if (arr && !arr.some((k) => k !== tlDrag!.key && Math.abs(k.t - nt) < 1e-3)) { tlDrag.key.t = Math.min(project.loop - 1 / 48, nt); arr.sort((a, b) => a.t - b.t); selKey = { prop: tlDrag.prop, t: tlDrag.key.t }; t = tlDrag.key.t; }
   }
 });
-tlCanvas.addEventListener('pointerup', () => { if (tlDrag?.mode === 'key') changed(); tlDrag = null; });
+tlCanvas.addEventListener('pointerup', () => { if (tlDrag?.mode === 'key' || dsDrag?.mode === 'key') { changed(); renderAll(); } tlDrag = null; dsDrag = null; });
+tlCanvas.addEventListener('wheel', (e) => { if (editor !== 'spine') return; e.preventDefault(); dsScroll += e.deltaY; }, { passive: false });
 
 // ---------- stage pointer: select, move, rotate, pivot, bones, look, pan, pinch ----------
 const pts = new Map<number, { x: number; y: number }>();
 let pinch: { d: number; cx: number; cy: number } | null = null;
 let lastTap = 0, wasPinch = false;
-let act: null | { kind: 'move' | 'rotate' | 'pivot' | 'bone-rot' | 'bone-head' | 'bone-new'; l?: Layer; start: { x: number; y: number }; v0: Record<string, number> } = null;
+let act: null | { kind: 'move' | 'rotate' | 'pivot' | 'bone-rot' | 'bone-head' | 'bone-new' | 's-rot' | 's-tr' | 's-sc'; l?: Layer; start: { x: number; y: number }; v0: Record<string, number> } = null;
 let newBone: { x0: number; y0: number; x1: number; y1: number } | null = null;
 let group: { l: Layer; x: number; y: number }[] = [];
 const loc = (e: PointerEvent) => { const r = stage.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
@@ -657,6 +690,10 @@ stage.addEventListener('pointerdown', (e) => {
     if (l && isBone(l)) { const { tail } = boneEnds(l); if (near(p, tail, 24)) { const q = toCanvas(tail.x, tail.y); x0 = q.x; y0 = q.y; } }
     newBone = { x0, y0, x1: c.x, y1: c.y }; act = { kind: 'bone-new', start: p, v0: {} }; dragging = true; return;
   }
+  if (editor === 'spine') {
+    if (pickParentFor) { const hit = pickBone(p) || pickLayer(p); if (hit && hit.id !== pickParentFor) { tryPickParent(hit); return; } }
+    spineDown(e, p); return;
+  }
   if (tool === 'bone') {
     if (l && isBone(l)) {
       const { head, tail } = boneEnds(l);
@@ -698,6 +735,7 @@ stage.addEventListener('pointermove', (e) => {
   const l = act.l!;
   const c = toCanvas(p.x, p.y), c0 = toCanvas(act.start.x, act.start.y);
   if (act.kind === 'bone-new' && newBone) { newBone.x1 = c.x; newBone.y1 = c.y; return; }
+  if (act.kind === 's-rot' || act.kind === 's-tr' || act.kind === 's-sc') { spineMove(p); return; }
   if (act.kind === 'pivot') {
     const q = apply(inv(parentWorld(l)), c.x, c.y);
     l.pivot = { x: Math.round(q.x), y: Math.round(q.y) };
@@ -751,6 +789,9 @@ const up = (e: PointerEvent) => {
       select(b.id);
       changed();
     }
+  } else if (act && act.kind.startsWith('s-')) {
+    if (!act.v0.moved) { if (act.v0.empty) select(null); }
+    else { changed(); renderAll(); }
   } else if (act) changed();
   act = null; newBone = null; group = []; dragging = false; wasPinch = false; pointer.x = 0; pointer.y = 0;
 };
@@ -770,6 +811,14 @@ function setPointer(p: { x: number; y: number }) {
 function renderTools() {
   toolChip.replaceChildren();
   if (!project) return;
+  if (editor === 'spine') {
+    const ph = h('div', { class: 'phase-seg' },
+      h('button', { class: phase === 'setup' ? 'on setup' : '', onclick: () => setPhase('setup'), title: 'Edit the skeleton and the rest pose' }, 'SETUP'),
+      h('button', { class: phase === 'animate' ? 'on animate' : '', onclick: () => setPhase('animate'), title: 'Pose the skeleton over time; every change is keyed' }, 'ANIMATE'));
+    const tb = (id: typeof sTool, label: string, key: string) => h('button', { class: 'hbtn' + (sTool === id ? ' on' : ''), title: `${label} (${key})`, onclick: () => setSTool(id) }, `${label}`);
+    toolChip.append(ph, tb('rotate', 'Rotate', 'R'), tb('translate', 'Translate', 'T'), tb('scale', 'Scale', 'S'), tb('create', 'Create', 'C'));
+    return;
+  }
   if (activeTab === 'bones' || tool !== 'layer') {
     toolChip.append(
       h('button', { class: 'hbtn' + (tool === 'bone' ? ' on' : ''), onclick: () => { tool = 'bone'; renderTools(); } }, 'Select / pose bone'),
@@ -783,10 +832,10 @@ window.addEventListener('drop', (e) => { e.preventDefault(); const f = [...(e.da
 
 // ---------- panels ----------
 const render: Record<string, () => void> = {
-  layers: renderLayers, properties: renderProperties, movement: renderMovement, physics: renderPhysics, bones: renderBones, model: renderModel, export: renderExport,
+  layers: renderLayers, properties: renderProperties, bone: () => renderBoneTab(), bind: () => renderBones(), movement: renderMovement, physics: renderPhysics, bones: renderBones, model: renderModel, export: renderExport,
   motion: () => { renderProperties(); renderMovement(); renderPhysics(); },
 };
-function renderAll() { for (const k of ['layers', 'properties', 'movement', 'physics', 'bones', 'model', 'export']) render[k](); renderTools(); }
+function renderAll() { for (const k of ['layers', 'properties', 'movement', 'bone', 'bind', 'physics', 'model', 'export']) render[k](); renderTools(); }
 function changed() { autosave(); snapshotSoon(); }
 const byId = (id: string | null) => (id ? project?.layers.find((x) => x.id === id) || null : null);
 function descendants(id: string): Set<string> {
@@ -987,6 +1036,7 @@ function iconBtn(label: string, title: string, on: () => void, opts: { disabled?
 }
 let lastRowTap = { id: '', t: 0 };
 function renderLayers() {
+  if (editor === 'spine') { renderTree(); return; }
   const b = bodies.layers; b.replaceChildren();
   b.append(h('h2', null, 'Layers'), h('p', { class: 'note' }, 'Same as PNGTuber Remix: the top of the list is drawn at the back, the bottom in front. Drag ⠿ onto a layer or folder to make it the parent (the layer goes to the bottom of its children), or between rows to reorder. A parent is drawn behind its children; use Z Order in Properties to put a parent in front of some of its children. Shift/Ctrl-click (or "Many" on iPad) selects several layers. Double-click a name to rename; Enter saves.'));
   if (!project) { b.append(h('p', { class: 'status' }, 'Import an illustration to see its layers.')); return; }
@@ -1299,7 +1349,7 @@ function boneMoves(bn: Layer) {
   return '';
 }
 function renderBones() {
-  const b = bodies.bones; b.replaceChildren();
+  const b = bodies.bind; b.replaceChildren();
   if (!project) { b.append(h('p', { class: 'status' }, 'Import an illustration first.')); return; }
   const p = project;
   const bones = p.layers.filter(isBone);
@@ -1307,7 +1357,7 @@ function renderBones() {
   // step 1
   b.append(section('1 · Draw bones', 'Tap "+ Draw bone", then drag on the picture from the joint (root) to the tip. For a chain (tail, braid, arm), keep the last bone selected and start the next one at its tip: it becomes its child. Tap "Done" when finished.',
     h('div', { class: 'row wrap' },
-      h('button', { class: 'btn small' + (tool === 'bone-new' ? ' primary' : ''), onclick: () => { tool = tool === 'bone-new' ? 'bone' : 'bone-new'; renderTools(); renderBones(); if (tool === 'bone-new') toast('Drag from the joint to the tip'); } }, tool === 'bone-new' ? 'Done drawing' : '+ Draw bone'),
+      h('button', { class: 'btn small' + (tool === 'bone-new' ? ' primary' : ''), onclick: () => { setSTool(sTool === 'create' ? 'rotate' : 'create'); renderBones(); renderTree(); if (sTool === 'create') toast('Drag from the joint to the tip'); } }, tool === 'bone-new' ? 'Done (Rotate tool)' : '+ Draw bone'),
       h('button', { class: 'btn small', disabled: !s || !isBone(s), onclick: () => select(null) }, 'Deselect (next = new chain)')),
     bones.length ? listBones(bones) : h('p', { class: 'status' }, 'No bones yet.')));
   if (!bones.length) return;
@@ -1339,24 +1389,14 @@ function renderBones() {
   // step 3: make them move
   const chainOf = (bn: Layer): Layer[] => { const out = [bn]; let kids = bones.filter((x) => x.parent === bn.id); let g = 0; while (kids.length && g++ < 30) { out.push(kids[0]); kids = bones.filter((x) => x.parent === kids[0].id); } return out; };
   const target = s && isBone(s) ? s : null;
-  b.append(section('3 · Make the bones move', 'Bound layers only change when their bones move. Pick a motion for the selected bone (and the bones after it in its chain), or turn on ● Record and drag a bone\'s tip at different times to pose it with keyframes. With Record off, dragging the tip edits the skeleton instead.',
+  b.append(section('3 · Make the bones move', 'Bound layers only change when their bones move. Either animate them yourself: switch to ANIMATE, move the playhead in the dopesheet and rotate / move the bones (every change is keyed), or let Rig Desk move them with one tap below.',
     target ? h('div', { class: 'preset-grid' },
       h('button', { class: 'preset', onclick: () => { for (const [i, x] of chainOf(target).entries()) { x.mv = x.mv || defaultMovement(); x.mv.rotDeg = 8; x.mv.rotFreq = 1; x.mv.phase = +(i * 0.1).toFixed(2); } sim.reset(); changed(); renderAll(); toast('Wave on the chain'); } }, 'Wave (chain)'),
       h('button', { class: 'preset', onclick: () => { target.mv = target.mv || defaultMovement(); target.mv.rotDeg = 10; target.mv.rotFreq = 1; sim.reset(); changed(); renderAll(); } }, 'Swing this bone'),
       h('button', { class: 'preset', onclick: () => { const ch = chainOf(target); ch[0].mv = ch[0].mv || defaultMovement(); if (!ch[0].mv.rotDeg) { ch[0].mv.rotDeg = 8; ch[0].mv.rotFreq = 1; } for (const x of ch.slice(1)) x.physics = { ...defaultPhysics(), on: true }; sim.reset(); changed(); renderAll(); toast('First bone swings, the rest follow with physics'); } }, 'Swing + physics'),
       h('button', { class: 'preset danger', onclick: () => { for (const x of chainOf(target)) { x.mv = defaultMovement(); if (x.physics) x.physics.on = false; } sim.reset(); changed(); renderAll(); } }, 'Stop')) : h('p', { class: 'status' }, 'Select a bone first.'),
-    h('div', { class: 'row wrap' }, h('button', { class: 'btn small' + (recording ? ' primary' : ''), onclick: () => { tlRec.click(); renderBones(); } }, recording ? '● Recording: drag bone tips' : '● Record a pose'))));
-  if (target) {
-    b.append(section(`Bone "${target.name}"`, null,
-      h('div', { class: 'grid2' },
-        numField('Joint X', () => target.pivot.x, (v) => editBoneSetup(target, () => setJoint(target, v, target.pivot.y))), numField('Joint Y', () => target.pivot.y, (v) => editBoneSetup(target, () => setJoint(target, target.pivot.x, v))),
-        numField('Angle (°)', () => ((target.angle || 0) * 180) / Math.PI, (v) => editBoneSetup(target, () => (target.angle = (v * Math.PI) / 180))), numField('Length', () => target.len || 60, (v) => editBoneSetup(target, () => (target.len = Math.max(4, v))))),
-      h('label', { class: 'field' }, 'Parent', parentSelect(target)),
-      (() => { const par = byId(target.parent); if (!par || !isBone(par)) return null;
-        return isConnected(target, par) ? h('p', { class: 'status' }, `✓ Joint connected to the tip of "${par.name}"`)
-          : h('div', { class: 'row wrap' }, h('span', { class: 'status grow' }, `Child of "${par.name}", joint not on its tip (dashed line)`), h('button', { class: 'btn small', onclick: () => { connectToParent(target); sim.reset(); changed(); renderAll(); } }, 'Connect to parent tip')); })(),
-      h('div', { class: 'row wrap' }, h('button', { class: 'btn small', onclick: () => rename(target, b.querySelector(`.bone-row[data-id="${target.id}"] .t`) as HTMLElement) }, 'Rename'), h('button', { class: 'btn small danger', onclick: () => { removeNode(target); changed(); renderAll(); } }, 'Delete bone'), h('button', { class: 'btn small', onclick: () => showTab('movement') }, 'More motion settings'))));
-  }
+    h('div', { class: 'row wrap' }, h('button', { class: 'btn small' + (phase === 'animate' ? ' primary' : ''), onclick: () => { setPhase(phase === 'animate' ? 'setup' : 'animate'); renderBones(); } }, phase === 'animate' ? 'In ANIMATE mode: pose the bones' : 'Switch to ANIMATE to key bones'))));
+  if (target) b.append(h('div', { class: 'row wrap' }, h('button', { class: 'btn small', onclick: () => showTab('bone') }, 'Joint, angle, parent → Transform tab')));
 }
 function listBones(bones: Layer[]) {
   const box = h('div', { class: 'layer-list' });
@@ -1432,6 +1472,345 @@ function renderModel() {
       h('button', { class: 'btn', onclick: async () => share(await projectZip(), `${safeName(p.name)}.rigdesk.zip`) }, 'Share'),
       h('button', { class: 'btn', onclick: pickImport }, 'Import another'),
       h('button', { class: 'btn danger', onclick: async () => { try { await dbDo('readwrite', (s) => s.delete(projectId)); } catch { /* */ } project = null; selection.clear(); selected = null; renderer.clear(); renderAll(); nameLbl.textContent = 'No illustration open'; showStart(); } }, 'Close & remove from device'))));
+}
+
+// ---------- Spine mode: Setup / Animate, Rotate / Translate / Scale / Create tools, tree, dopesheet ----------
+type Ch = 'rot' | 'tr' | 'sc' | 'op';
+const CH: Record<Ch, { label: string; props: Prop[] }> = { rot: { label: 'Rotate', props: ['rot'] }, tr: { label: 'Translate', props: ['x', 'y'] }, sc: { label: 'Scale', props: ['sx', 'sy'] }, op: { label: 'Opacity', props: ['op'] } };
+const FPS = 30;
+const isSetup = () => editor === 'spine' && phase === 'setup';
+function setBase(l: Layer, prop: Prop, v: number) {
+  if (prop === 'op') { l.opacity = v; return; }
+  l.base = l.base || { x: 0, y: 0, rot: 0, sx: 1, sy: 1 };
+  (l.base as any)[prop] = v;
+}
+function baseOf(l: Layer, prop: Prop): number {
+  if (prop === 'op') return l.opacity;
+  const b = l.base as any;
+  return b ? b[prop] ?? (prop === 'sx' || prop === 'sy' ? 1 : 0) : prop === 'sx' || prop === 'sy' ? 1 : 0;
+}
+/** Spine: Setup edits the rest pose, Animate keys at the playhead (auto key) */
+function spineSet(l: Layer, prop: Prop, v: number) {
+  if (isSetup()) setBase(l, prop, v);
+  else { const tt = snapT(t); keyAbs(l, prop, tt, v); selKeyG = { l: l.id, props: [prop], t: tt }; }
+}
+const snapT = (x: number) => +(Math.round(x * FPS) / FPS).toFixed(4);
+function setPhase(ph: 'setup' | 'animate') {
+  phase = ph;
+  recording = ph === 'animate';
+  tlRec.classList.toggle('on', recording);
+  document.body.classList.toggle('spine-setup', editor === 'spine' && ph === 'setup');
+  if (ph === 'setup') { playing = false; tlPlay.textContent = 'Play'; }
+  sim.reset();
+  renderTools(); render.bone(); render.layers();
+}
+function setSTool(tl: typeof sTool) {
+  sTool = tl;
+  tool = tl === 'create' ? 'bone-new' : 'bone';
+  renderTools();
+}
+function switchEditor(m: 'remix' | 'spine') {
+  editor = m;
+  if (project) (project as any).editor = m;
+  document.body.classList.toggle('mode-spine', m === 'spine');
+  modeSeg.querySelectorAll('button').forEach((b) => b.classList.toggle('on', (b as HTMLElement).dataset.m === m));
+  buildTabs();
+  if (m === 'spine') { setSTool(sTool); setPhase(phase); } else { tool = 'layer'; recording = false; tlRec.classList.remove('on'); document.body.classList.remove('spine-setup'); }
+  timeline.querySelector('.tl-bar')!.classList.toggle('spine', m === 'spine');
+  showTab(m === 'spine' ? 'bone' : 'properties');
+  renderAll();
+  if (project) autosave();
+}
+
+// ----- tree (left panel in Spine mode) -----
+function ownerBone(l: Layer): Layer | null {
+  if (l.skin?.length) return byId(l.skin[0]);
+  const par = byId(l.parent);
+  return par && isBone(par) ? par : null;
+}
+function renderTree() {
+  const b = bodies.layers; b.replaceChildren();
+  b.append(h('h2', null, 'Tree'), h('p', { class: 'note' }, 'Like the Spine tree: the skeleton\'s bones in their hierarchy, with the images each bone moves listed under it (〰 bends with the bone, 📌 attached rigidly). Images not on any bone are listed at the bottom. Draw order (who is in front) still comes from the layer list in Remix mode and Z Order.'));
+  if (!project) { b.append(h('p', { class: 'status' }, 'Import an illustration first.')); return; }
+  const p = project;
+  const l0 = sel();
+  b.append(h('div', { class: 'tool-row' },
+    iconBtn('+ Bone', 'Create tool: drag from the joint to the tip', () => setSTool('create'), { cls: sTool === 'create' ? 'on' : '' }),
+    iconBtn('Rename', 'Rename (Enter saves)', () => l0 && rename(l0), { disabled: !l0 }),
+    iconBtn('Set parent', 'Then tap the new parent bone', () => (pickParentFor ? endPickParent() : startPickParent()), { disabled: !l0, cls: pickParentFor ? 'on' : '' }),
+    iconBtn('Delete', 'Delete the selected bone or image', deleteSelected, { disabled: !l0, cls: 'danger' })), pickBanner);
+  const bones = p.layers.filter(isBone);
+  const imgs = p.layers.filter((l) => !l.isGroup && !isBone(l));
+  const list = h('div', { class: 'layer-list tree' + (pickParentFor ? ' picking' : '') });
+  const row = (l: Layer, depth: number, label: Node | string, tag: string, extra = '') => {
+    const kids = isBone(l) && (bones.some((x) => x.parent === l.id) || imgs.some((x) => ownerBone(x) === l));
+    const tw = kids ? h('button', { class: 'twisty', 'aria-label': l.collapsed ? 'Open' : 'Close' }, l.collapsed ? '▸' : '▾') : h('span', { class: 'twisty-sp' });
+    tw.addEventListener('click', (e) => { e.stopPropagation(); l.collapsed = !l.collapsed; autosave(); renderTree(); });
+    const name = h('span', { class: 't' }, label);
+    const r = h('div', { class: 'list-item layer-row' + extra + (selection.has(l.id) ? (selected === l.id ? ' on' : ' on2') : ''), 'data-id': l.id, style: `padding-left:${4 + depth * 14}px` }, tw, name, tag ? h('small', { class: 'tag' }, tag) : null);
+    r.onclick = (e) => {
+      if (tryPickParent(l)) return;
+      const now = performance.now(), dbl = lastRowTap.id === l.id && now - lastRowTap.t < 450;
+      lastRowTap = { id: l.id, t: now };
+      if (dbl) { lastRowTap = { id: '', t: 0 }; rename(l); return; }
+      select(l.id, e.shiftKey || e.ctrlKey || e.metaKey);
+    };
+    list.append(r);
+  };
+  list.append(h('div', { class: 'tree-head' }, '🦴 Skeleton'));
+  const walk = (parent: string | null, depth: number) => {
+    const level = bones.filter((x) => (parent ? x.parent === parent : !x.parent || !isBone(byId(x.parent) || ({} as Layer))));
+    for (const bn of level) {
+      const mv = boneMoves(bn);
+      const keys = bn.keys && Object.values(bn.keys).some((k) => k?.length);
+      row(bn, depth, `🦴 ${bn.name}`, [mv && mv !== 'keyframes' ? mv : '', keys ? '◆' : ''].filter(Boolean).join(' · '), ' bone-row');
+      if (bn.collapsed) continue;
+      for (const im of imgs.filter((x) => ownerBone(x) === bn)) row(im, depth + 1, `${im.parent === bn.id ? '📌' : '〰'} ${im.name}`, im.skin && im.skin.length > 1 ? `+${im.skin.length - 1} bones` : '', ' att-row');
+      walk(bn.id, depth + 1);
+    }
+  };
+  if (!bones.length) list.append(h('p', { class: 'status' }, 'No bones yet. Tap "+ Bone" (or press C) and drag on the picture.'));
+  else walk(null, 0);
+  const free = imgs.filter((x) => !ownerBone(x));
+  if (free.length) {
+    list.append(h('div', { class: 'tree-head' }, `🖼 Images not on bones (${free.length})`));
+    for (const im of free) row(im, 0, im.name, im.keys && Object.values(im.keys).some((k) => k?.length) ? '◆' : '');
+  }
+  b.append(list);
+}
+
+// ----- Transform tab -----
+function renderBoneTab() {
+  const b = bodies.bone; b.replaceChildren();
+  (render as any).motionValues = () => {};
+  const l = sel();
+  if (!project || !l) { b.append(h('p', { class: 'status' }, project ? 'Select a bone or image (tap it on the picture or in the tree).' : 'Import an illustration first.')); return; }
+  inspHead(l, b);
+  const bone = isBone(l);
+  if (isSetup()) {
+    if (bone) {
+      b.append(section('Setup pose', 'The rest pose of the skeleton. Changing a bone here (or with the tools on the stage) moves its whole chain. Animations are added on top in Animate mode.',
+        h('div', { class: 'grid2' },
+          numField('Rotation (°)', () => ((l.angle || 0) * 180) / Math.PI, (v) => editBoneSetup(l, () => (l.angle = (v * Math.PI) / 180)), 0.5),
+          numField('Length', () => l.len || 60, (v) => editBoneSetup(l, () => (l.len = Math.max(4, v)))),
+          numField('X', () => l.pivot.x, (v) => editBoneSetup(l, () => setJoint(l, v, l.pivot.y))),
+          numField('Y', () => l.pivot.y, (v) => editBoneSetup(l, () => setJoint(l, l.pivot.x, v))))));
+    } else {
+      b.append(section('Setup pose', 'Where this image rests. In Animate mode, its keys are added on top.',
+        h('div', { class: 'grid2' },
+          numField('X', () => baseOf(l, 'x'), (v) => setBase(l, 'x', v)), numField('Y', () => baseOf(l, 'y'), (v) => setBase(l, 'y', v)),
+          numField('Rotation (°)', () => baseOf(l, 'rot'), (v) => setBase(l, 'rot', v), 0.5), numField('Opacity', () => l.opacity, (v) => setBase(l, 'op', Math.max(0, Math.min(1, v))), 0.05),
+          numField('Scale X', () => baseOf(l, 'sx'), (v) => setBase(l, 'sx', v), 0.01), numField('Scale Y', () => baseOf(l, 'sy'), (v) => setBase(l, 'sy', v), 0.01))));
+    }
+  } else {
+    // animate: values at the playhead + a key button per channel, like Spine
+    const inputs: { prop: Prop; el: HTMLInputElement }[] = [];
+    const tt = () => snapT(t);
+    const keyAt = (prop: Prop) => !!l.keys?.[prop]?.some((k) => Math.abs(k.t - tt()) < 1e-3);
+    const chRow = (ch: Ch) => {
+      const props = CH[ch].props;
+      const has = props.every(keyAt), any = props.some((pr) => l.keys?.[pr]?.length);
+      const kb = h('button', { class: 'keybtn' + (has ? ' on' : any ? ' some' : ''), title: has ? 'Remove the key at the playhead' : 'Key this channel at the playhead', 'aria-label': `Key ${CH[ch].label}` }, has ? '◆' : '◇');
+      kb.onclick = () => {
+        for (const pr of props) {
+          if (has) { const arr = l.keys![pr]!; const i = arr.findIndex((k) => Math.abs(k.t - tt()) < 1e-3); if (i >= 0) arr.splice(i, 1); }
+          else keyAbs(l, pr, tt(), propNow(l, pr));
+        }
+        changed(); renderBoneTab(); renderTree();
+      };
+      const fields = props.map((pr) => {
+        const el = h('input', { type: 'number', step: pr === 'sx' || pr === 'sy' || pr === 'op' ? 0.01 : pr === 'rot' ? 0.5 : 1, value: +propNow(l, pr).toFixed(2) });
+        el.oninput = () => { if (el.value === '' || isNaN(+el.value)) return; spineSet(l, pr, +el.value); changed(); };
+        el.addEventListener('keydown', (e) => { if (e.key === 'Enter') { el.blur(); renderBoneTab(); renderTree(); } });
+        inputs.push({ prop: pr, el });
+        return el;
+      });
+      return h('div', { class: 'ch-row' }, h('span', { class: 'slabel' }, CH[ch].label), h('div', { class: 'ch-fields' }, ...fields), kb);
+    };
+    (render as any).motionValues = () => { for (const { prop, el } of inputs) if (document.activeElement !== el) el.value = String(+propNow(l, prop).toFixed(2)); };
+    b.append(section(`Pose at frame ${Math.round(t * FPS)}`, 'Animate mode keys automatically: rotating, moving or scaling on the stage (or typing a value) sets a key at the playhead. ◇ = no key here, ◆ = key here (tap to remove), half-lit = the channel has keys elsewhere. Translate and Scale are X and Y.',
+      chRow('rot'), chRow('tr'), chRow('sc'), bone ? null : chRow('op'),
+      h('div', { class: 'row wrap' },
+        h('button', { class: 'btn small', onclick: () => { for (const ch of (bone ? ['rot', 'tr', 'sc'] : ['rot', 'tr', 'sc', 'op']) as Ch[]) for (const pr of CH[ch].props) keyAbs(l, pr, tt(), propNow(l, pr)); changed(); renderBoneTab(); renderTree(); } }, '◆ Key all channels'),
+        h('button', { class: 'btn small', onclick: () => { for (const ch of ['rot', 'tr', 'sc'] as Ch[]) for (const pr of CH[ch].props) setKey(l, pr, tt(), pr === 'sx' || pr === 'sy' ? 1 : 0); changed(); renderBoneTab(); } }, 'Key setup pose here'))));
+  }
+  if (bone) {
+    const par = byId(l.parent);
+    b.append(section('Hierarchy', null, h('label', { class: 'field' }, 'Parent', parentSelect(l)),
+      par && isBone(par) ? (isConnected(l, par) ? h('p', { class: 'status' }, `✓ Joint connected to the tip of "${par.name}"`)
+        : h('div', { class: 'row wrap' }, h('span', { class: 'status grow' }, `Child of "${par.name}", joint not on its tip (dashed line)`), h('button', { class: 'btn small', onclick: () => { connectToParent(l); sim.reset(); changed(); renderAll(); } }, 'Connect to parent tip'))) : null));
+  } else {
+    const ob = ownerBone(l);
+    b.append(section('Bone', null, h('p', { class: 'status' }, ob ? `${l.parent === ob.id ? 'Attached to' : 'Bends with'} "${ob.name}"${l.skin && l.skin.length > 1 ? ` and ${l.skin.length - 1} more` : ''}.` : 'Not on a bone yet. Select a bone and bind this image in the Rig tab.')));
+  }
+}
+
+// ----- dopesheet (timeline in Spine mode) -----
+type DRow = { kind: 'sum' } | { kind: 'item'; l: Layer } | { kind: 'ch'; l: Layer; ch: Ch };
+let selKeyG: { l: string | null; props: Prop[]; t: number } | null = null; // l null = summary (all layers)
+let dsScroll = 0;
+const DS = { label: 118, ruler: 18, row: 20 };
+function dsRows(): DRow[] {
+  const p = project!;
+  const rows: DRow[] = [{ kind: 'sum' }];
+  const order: Layer[] = [];
+  const bones = p.layers.filter(isBone);
+  const walk = (parent: string | null) => { for (const bn of bones.filter((x) => (parent ? x.parent === parent : !x.parent || !isBone(byId(x.parent) || ({} as Layer))))) { order.push(bn); walk(bn.id); } };
+  walk(null);
+  for (const l of p.layers) if (!isBone(l) && !l.isGroup && ((l.keys && Object.values(l.keys).some((k) => k?.length)) || l.id === selected)) order.push(l);
+  for (const l of order) {
+    rows.push({ kind: 'item', l });
+    if (l.id === selected) for (const ch of (isBone(l) ? ['rot', 'tr', 'sc'] : ['rot', 'tr', 'sc', 'op']) as Ch[]) rows.push({ kind: 'ch', l, ch });
+  }
+  return rows;
+}
+function rowProps(r: DRow): { l: Layer; props: Prop[] }[] {
+  if (r.kind === 'sum') return project!.layers.filter((l) => l.keys).map((l) => ({ l, props: PROPS.map((x) => x.id) }));
+  if (r.kind === 'item') return [{ l: r.l, props: PROPS.map((x) => x.id) }];
+  return [{ l: r.l, props: CH[r.ch].props }];
+}
+function rowTimes(r: DRow): number[] {
+  const s = new Set<number>();
+  for (const { l, props } of rowProps(r)) for (const pr of props) for (const k of l.keys?.[pr] || []) s.add(+k.t.toFixed(4));
+  return [...s].sort((a, b) => a - b);
+}
+function dsX(tt: number) { return DS.label + (tt / project!.loop) * (tlCanvas.clientWidth - DS.label - 12); }
+function dsT(x: number) { return Math.max(0, Math.min(project!.loop, ((x - DS.label) / (tlCanvas.clientWidth - DS.label - 12)) * project!.loop)); }
+function drawDopesheet() {
+  const c = tlCanvas, ctx = c.getContext('2d')!;
+  const dpr = c.width / Math.max(1, c.clientWidth);
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, c.width, c.height); ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  if (!project) return;
+  const W = c.clientWidth, H = c.clientHeight, p = project;
+  const frames = Math.round(p.loop * FPS);
+  tlTime.textContent = `frame ${Math.round(t * FPS)} / ${frames}`;
+  ctx.font = '11px system-ui'; ctx.textBaseline = 'middle';
+  const rows = dsRows();
+  dsScroll = Math.max(0, Math.min(dsScroll, Math.max(0, rows.length * DS.row - (H - DS.ruler))));
+  ctx.save(); ctx.beginPath(); ctx.rect(0, DS.ruler, W, H - DS.ruler); ctx.clip();
+  rows.forEach((r, i) => {
+    const y = DS.ruler + i * DS.row - dsScroll;
+    if (y + DS.row < DS.ruler || y > H) return;
+    const isSel = r.kind !== 'sum' && r.l.id === selected && r.kind === 'item';
+    ctx.fillStyle = isSel ? '#3a3413' : r.kind === 'ch' ? '#191b1f' : i % 2 ? '#22252b' : '#1e2025'; ctx.fillRect(0, y, W, DS.row);
+    ctx.textAlign = 'left';
+    const label = r.kind === 'sum' ? 'Summary' : r.kind === 'item' ? (isBone(r.l) ? '🦴 ' : '🖼 ') + r.l.name : '   ' + CH[r.ch].label;
+    ctx.fillStyle = r.kind === 'ch' ? '#9a9ca3' : '#ece9e1';
+    ctx.fillText(label.length > 18 ? label.slice(0, 17) + '…' : label, 6, y + DS.row / 2);
+    const times = rowTimes(r);
+    const col = r.kind === 'sum' ? '#cfcfcf' : r.kind === 'item' ? '#9ad0ff' : r.ch === 'rot' ? '#5fd38d' : r.ch === 'tr' ? '#6aa9ff' : r.ch === 'sc' ? '#ff6b5e' : '#c99cff';
+    for (const tk of times) {
+      const x = dsX(tk), cy = y + DS.row / 2;
+      const on = selKeyG && Math.abs(selKeyG.t - tk) < 1e-3 && ((r.kind === 'sum' && selKeyG.l === null) || (r.kind !== 'sum' && selKeyG.l === r.l.id && sameProps(selKeyG.props, rowProps(r)[0].props)));
+      ctx.fillStyle = on ? '#f4d23c' : col;
+      ctx.beginPath(); ctx.moveTo(x, cy - 5); ctx.lineTo(x + 5, cy); ctx.lineTo(x, cy + 5); ctx.lineTo(x - 5, cy); ctx.closePath(); ctx.fill();
+    }
+  });
+  ctx.restore();
+  // ruler in frames
+  ctx.fillStyle = '#15171a'; ctx.fillRect(0, 0, W, DS.ruler);
+  ctx.fillStyle = '#9a9ca3'; ctx.textAlign = 'left';
+  const pxPerF = (W - DS.label - 12) / Math.max(1, frames);
+  const stepF = pxPerF > 14 ? 1 : pxPerF > 6 ? 5 : pxPerF > 2 ? 10 : 30;
+  for (let f = 0; f <= frames; f += stepF) { const x = dsX(f / FPS); const major = f % (stepF * 2) === 0 || stepF >= 10; ctx.fillRect(x, major ? 0 : 8, 1, major ? 8 : 4); if (major) ctx.fillText(String(f), x + 2, 11); }
+  const px = dsX(t);
+  ctx.fillStyle = isSetup() ? '#6b6e75' : '#ff6b5e'; ctx.fillRect(px - 0.75, 0, 1.5, H);
+  if (isSetup()) { ctx.fillStyle = 'rgba(16,17,20,.72)'; ctx.fillRect(DS.label, DS.ruler, W - DS.label, H - DS.ruler); ctx.fillStyle = '#ece9e1'; ctx.textAlign = 'center'; ctx.fillText('SETUP mode: the stage shows the rest pose. Switch to ANIMATE to add and edit keys.', (W + DS.label) / 2, DS.ruler + (H - DS.ruler) / 2); }
+}
+const sameProps = (a: Prop[], b: Prop[]) => a.length === b.length && a.every((x) => b.includes(x));
+let dsDrag: { mode: 'scrub' | 'key'; row?: DRow; t0?: number; cur?: number } | null = null;
+function groupKeys(r: DRow, tt: number): Key[] {
+  const out: Key[] = [];
+  for (const { l, props } of rowProps(r)) for (const pr of props) for (const k of l.keys?.[pr] || []) if (Math.abs(k.t - tt) < 1e-3) out.push(k);
+  return out;
+}
+function dsDown(e: PointerEvent) {
+  if (!project) return;
+  const r = tlCanvas.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
+  if (y < DS.ruler) { if (!isSetup()) { t = dsT(x); playing = false; tlPlay.textContent = 'Play'; dsDrag = { mode: 'scrub' }; } return; }
+  const rows = dsRows();
+  const row = rows[Math.floor((y - DS.ruler + dsScroll) / DS.row)];
+  if (!row) return;
+  if (x < DS.label) { if (row.kind !== 'sum') { select(row.l.id); showTab('bone'); } return; }
+  if (isSetup()) return;
+  const tk = rowTimes(row).find((tt) => Math.abs(dsX(tt) - x) < 8);
+  if (tk !== undefined) {
+    selKeyG = row.kind === 'sum' ? { l: null, props: PROPS.map((q) => q.id), t: tk } : { l: row.l.id, props: rowProps(row)[0].props, t: tk };
+    const k0 = groupKeys(row, tk)[0]; if (k0) tlEase.value = k0.ease;
+    t = tk; playing = false; tlPlay.textContent = 'Play';
+    dsDrag = { mode: 'key', row, t0: tk, cur: tk };
+    return;
+  }
+  t = dsT(x); playing = false; tlPlay.textContent = 'Play'; dsDrag = { mode: 'scrub' };
+}
+function dsMove(e: PointerEvent) {
+  if (!dsDrag || !project) return;
+  const r = tlCanvas.getBoundingClientRect(), x = e.clientX - r.left;
+  if (dsDrag.mode === 'scrub') { t = dsT(x); return; }
+  const nt = Math.min(snapT(dsT(x)), snapT(project.loop - 1 / FPS));
+  if (dsDrag.row && dsDrag.cur !== undefined && Math.abs(nt - dsDrag.cur) > 1e-4) {
+    // retime every key of the group; skip if any channel already has a key at the target frame
+    const ks = groupKeys(dsDrag.row, dsDrag.cur);
+    const clash = rowProps(dsDrag.row).some(({ l, props }) => props.some((pr) => (l.keys?.[pr] || []).some((k) => !ks.includes(k) && Math.abs(k.t - nt) < 1e-3)));
+    if (clash) return;
+    for (const k of ks) k.t = nt;
+    for (const { l } of rowProps(dsDrag.row)) for (const pr of PROPS) l.keys?.[pr.id]?.sort((a, b) => a.t - b.t);
+    dsDrag.cur = nt; if (selKeyG) selKeyG.t = nt; t = nt;
+  }
+}
+function dsDeleteKey() {
+  if (!selKeyG || !project) { toast('Tap a key diamond first'); return; }
+  const g = selKeyG;
+  const targets = g.l === null ? project.layers : [byId(g.l)!].filter(Boolean);
+  for (const l of targets) for (const pr of g.props) { const arr = l.keys?.[pr]; if (!arr) continue; const i = arr.findIndex((k) => Math.abs(k.t - g.t) < 1e-3); if (i >= 0) arr.splice(i, 1); }
+  selKeyG = null; changed(); renderAll();
+}
+function dsSetEase(v: Key['ease']) {
+  if (!selKeyG || !project) return;
+  const g = selKeyG;
+  const targets = g.l === null ? project.layers : [byId(g.l)!].filter(Boolean);
+  for (const l of targets) for (const pr of g.props) for (const k of l.keys?.[pr] || []) if (Math.abs(k.t - g.t) < 1e-3) k.ease = v;
+  changed();
+}
+
+// ----- stage tools -----
+function spineDown(e: PointerEvent, p: { x: number; y: number }) {
+  const hitB = pickBone(p);
+  let hit: Layer | null = hitB;
+  if (!hit) { const im = pickLayer(p); if (im) hit = im.skin?.length ? byId(im.skin[0]) : im; }
+  let l = sel();
+  let fromEmpty = false;
+  if (hit) { if (hit.id !== selected) select(hit.id); l = hit; }
+  else fromEmpty = true;
+  if (!l || l.isGroup) { setPointer(p); return; }
+  const kind = sTool === 'translate' ? 's-tr' : sTool === 'scale' ? 's-sc' : 's-rot';
+  act = { kind, l, start: p, v0: { moved: 0, empty: fromEmpty ? 1 : 0, angle: l.angle || 0, len: l.len || 60, px: l.pivot.x, py: l.pivot.y,
+    rot: isSetup() ? baseOf(l, 'rot') : propNow(l, 'rot'), x: isSetup() ? baseOf(l, 'x') : propNow(l, 'x'), y: isSetup() ? baseOf(l, 'y') : propNow(l, 'y'),
+    sx: isSetup() ? baseOf(l, 'sx') : propNow(l, 'sx'), sy: isSetup() ? baseOf(l, 'sy') : propNow(l, 'sy') } } as any;
+  dragging = true;
+}
+function spineMove(p: { x: number; y: number }) {
+  const a = act!, l = a.l!, v = a.v0;
+  if (Math.hypot(p.x - a.start.x, p.y - a.start.y) > 4) v.moved = 1;
+  if (!v.moved) return;
+  const bone = isBone(l);
+  const center = bone ? boneEnds(l).head : (() => { const q = pivotWorld(l); return toScreen(q.x, q.y); })();
+  if (a.kind === 's-rot') {
+    const a0 = Math.atan2(a.start.y - center.y, a.start.x - center.x), a1 = Math.atan2(p.y - center.y, p.x - center.x);
+    let d = ((a1 - a0) * 180) / Math.PI; if (d > 180) d -= 360; if (d < -180) d += 360;
+    if (isSetup() && bone) editBoneSetup(l, () => (l.angle = v.angle + (d * Math.PI) / 180));
+    else spineSet(l, 'rot', +(v.rot + d).toFixed(2));
+  } else if (a.kind === 's-tr') {
+    const ip = inv(parentWorld(l)), c0 = toCanvas(a.start.x, a.start.y), c1 = toCanvas(p.x, p.y);
+    const d0 = apply(ip, c0.x, c0.y), d1 = apply(ip, c1.x, c1.y), dx = d1.x - d0.x, dy = d1.y - d0.y;
+    if (isSetup() && bone) editBoneSetup(l, () => setJoint(l, Math.round(v.px + dx), Math.round(v.py + dy)));
+    else { spineSet(l, 'x', Math.round(v.x + dx)); spineSet(l, 'y', Math.round(v.y + dy)); }
+  } else if (a.kind === 's-sc') {
+    const k = Math.max(0.05, Math.hypot(p.x - center.x, p.y - center.y) / Math.max(8, Math.hypot(a.start.x - center.x, a.start.y - center.y)));
+    if (isSetup() && bone) editBoneSetup(l, () => (l.len = Math.max(4, v.len * k)));
+    else { spineSet(l, 'sx', +(v.sx * k).toFixed(3)); spineSet(l, 'sy', +(v.sy * k).toFixed(3)); }
+  }
+  render.motionValues?.();
 }
 
 // ---------- export ----------
@@ -1578,4 +1957,4 @@ async function runExport(prog: HTMLElement, status: HTMLElement, result: HTMLEle
 // ---------- start ----------
 renderAll();
 showStart();
-(window as any).__anim = { get project() { return project; }, get selection() { return [...selection]; }, pasteMotion, copyMotion, groupIntoFolder, setParentMany, byId, get view() { return view; }, get t() { return t; }, importFiles, evaluate, select, showTab, setTool: (x: typeof tool) => { tool = x; renderTools(); }, setRec: (v: boolean) => { if (recording !== v) tlRec.click(); }, pause: () => { playing = false; } };
+(window as any).__anim = { get project() { return project; }, get selection() { return [...selection]; }, pasteMotion, copyMotion, groupIntoFolder, setParentMany, byId, get view() { return view; }, get t() { return t; }, set t(v: number) { t = v; playing = false; }, importFiles, evaluate, select, showTab, setTool: (x: typeof tool) => { tool = x; renderTools(); }, setRec: (v: boolean) => { if (recording !== v) tlRec.click(); }, pause: () => { playing = false; } };

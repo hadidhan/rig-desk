@@ -442,6 +442,40 @@ function boneEnds(b: Layer) {
   return { head: toScreen(h0.x, h0.y), tail: toScreen(h1.x, h1.y) };
 }
 
+// ----- skeleton setup edits move the whole chain (like Spine): children keep their joints -----
+const boneKids = (b: Layer) => project!.layers.filter((x) => isBone(x) && x.parent === b.id);
+const boneDesc = (b: Layer) => [...descendants(b.id)].map((id) => byId(id)!).filter((x) => x && isBone(x));
+const isConnected = (k: Layer, par: Layer) => { const t2 = boneTail(par); return Math.hypot(k.pivot.x - t2.x, k.pivot.y - t2.y) < 2; };
+function setJoint(d: Layer, x: number, y: number) { d.pivot = { x, y }; d.x = x; d.y = y; }
+function editBoneSetup(b: Layer, fn: () => void) {
+  const oh = { ...b.pivot }, oa = b.angle || 0;
+  const connected = boneKids(b).filter((k) => isConnected(k, b));
+  fn();
+  const da = (b.angle || 0) - oa, dx = b.pivot.x - oh.x, dy = b.pivot.y - oh.y;
+  if (da || dx || dy) {
+    const c = Math.cos(da), sn = Math.sin(da);
+    for (const d of boneDesc(b)) {
+      const rx = d.pivot.x - oh.x, ry = d.pivot.y - oh.y;
+      setJoint(d, oh.x + rx * c - ry * sn + dx, oh.y + rx * sn + ry * c + dy);
+      d.angle = (d.angle || 0) + da;
+    }
+  }
+  // a new length moves the tip: children joined at the tip go with it
+  const tip = boneTail(b);
+  for (const k of connected) {
+    const sx = tip.x - k.pivot.x, sy = tip.y - k.pivot.y;
+    if (Math.abs(sx) + Math.abs(sy) > 1e-6) for (const d of [k, ...boneDesc(k)]) setJoint(d, d.pivot.x + sx, d.pivot.y + sy);
+  }
+}
+/** snap a bone's joint onto its parent bone's tip (the bone and its children move along) */
+function connectToParent(b: Layer) {
+  const par = byId(b.parent);
+  if (!par || !isBone(par)) return false;
+  const tip = boneTail(par);
+  editBoneSetup(b, () => setJoint(b, tip.x, tip.y));
+  return true;
+}
+
 function drawOverlay() {
   const ctx = overlay.getContext('2d')!;
   const dpr = overlay.width / Math.max(1, stage.clientWidth);
@@ -453,6 +487,20 @@ function drawOverlay() {
   ctx.strokeStyle = 'rgba(255,255,255,.18)'; ctx.lineWidth = 1; ctx.setLineDash([4, 4]); ctx.strokeRect(a.x, a.y, b.x - a.x, b.y - a.y); ctx.setLineDash([]);
   // bones
   const boneMode = tool !== 'layer';
+  for (const bn of project.layers.filter(isBone)) {
+    const par = byId(bn.parent);
+    if (!par || !isBone(par)) continue;
+    const ch = boneEnds(bn).head, pe = boneEnds(par);
+    const vx = pe.tail.x - pe.head.x, vy = pe.tail.y - pe.head.y, L2 = vx * vx + vy * vy || 1;
+    const u = Math.max(0, Math.min(1, ((ch.x - pe.head.x) * vx + (ch.y - pe.head.y) * vy) / L2));
+    const q = { x: pe.head.x + vx * u, y: pe.head.y + vy * u };
+    if (Math.hypot(q.x - ch.x, q.y - ch.y) < 3) continue;
+    ctx.globalAlpha = boneMode ? 0.9 : 0.3;
+    ctx.strokeStyle = bn.id === selected || par.id === selected ? '#f4d23c' : '#9ad0ff';
+    ctx.lineWidth = 1.5; ctx.setLineDash([4, 3]);
+    ctx.beginPath(); ctx.moveTo(q.x, q.y); ctx.lineTo(ch.x, ch.y); ctx.stroke(); ctx.setLineDash([]);
+    ctx.globalAlpha = 1;
+  }
   for (const bn of project.layers.filter(isBone)) {
     const { head, tail } = boneEnds(bn);
     const dx = tail.x - head.x, dy = tail.y - head.y, L = Math.hypot(dx, dy) || 1;
@@ -661,7 +709,7 @@ stage.addEventListener('pointermove', (e) => {
     const pm = parentWorld(l), ip = inv(pm);
     const d0 = apply(ip, c0.x, c0.y), d1 = apply(ip, c.x, c.y);
     const dx = d1.x - d0.x, dy = d1.y - d0.y;
-    if (act.kind === 'bone-head' && !recording) { l.pivot = { x: act.v0.px + dx, y: act.v0.py + dy }; }
+    if (act.kind === 'bone-head' && !recording) editBoneSetup(l, () => setJoint(l, act!.v0.px + dx, act!.v0.py + dy));
     else {
       setProp(l, 'x', Math.round(act.v0.x + dx)); setProp(l, 'y', Math.round(act.v0.y + dy));
       for (const g of group) {
@@ -680,8 +728,10 @@ stage.addEventListener('pointermove', (e) => {
       // setup pose: drag the tip to change the bone's resting direction and length
       const pm = parentWorld(l), ip = inv(pm);
       const tip = apply(ip, c.x, c.y);
-      l.angle = Math.atan2(tip.y - l.pivot.y, tip.x - l.pivot.x);
-      l.len = Math.max(8, Math.hypot(tip.x - l.pivot.x, tip.y - l.pivot.y));
+      editBoneSetup(l, () => {
+        l.angle = Math.atan2(tip.y - l.pivot.y, tip.x - l.pivot.x);
+        l.len = Math.max(8, Math.hypot(tip.x - l.pivot.x, tip.y - l.pivot.y));
+      });
     } else setProp(l, 'rot', +(act.v0.rot + d).toFixed(1));
     render.motionValues?.();
   }
@@ -835,7 +885,10 @@ function tryPickParent(target: Layer | null): boolean {
 function setParentMany(list: Layer[], target: Layer | null) {
   const ok = list.filter((c) => !(target && (target.id === c.id || descendants(c.id).has(target.id))));
   if (!ok.length) { toast("Can't: that would make a loop", true); renderLayers(); return; }
-  for (const c of ok) { c.parent = target ? target.id : null; if (target && isBone(target)) c.skin = undefined; putLast(c); }
+  for (const c of ok) {
+    c.parent = target ? target.id : null; if (target && isBone(target)) c.skin = undefined; putLast(c);
+    if (target && isBone(target) && isBone(c)) connectToParent(c);
+  }
   sim.reset(); changed(); renderAll();
   toast(target ? `${ok.length > 1 ? `${ok.length} layers` : ok[0].name} → child of ${target.name}` : `${ok.length > 1 ? `${ok.length} layers are` : `${ok[0].name} is`} top level now`);
 }
@@ -1296,9 +1349,12 @@ function renderBones() {
   if (target) {
     b.append(section(`Bone "${target.name}"`, null,
       h('div', { class: 'grid2' },
-        numField('Joint X', () => target.pivot.x, (v) => { target.pivot.x = v; target.x = v; }), numField('Joint Y', () => target.pivot.y, (v) => { target.pivot.y = v; target.y = v; }),
-        numField('Angle (°)', () => ((target.angle || 0) * 180) / Math.PI, (v) => (target.angle = (v * Math.PI) / 180)), numField('Length', () => target.len || 60, (v) => (target.len = Math.max(4, v)))),
+        numField('Joint X', () => target.pivot.x, (v) => editBoneSetup(target, () => setJoint(target, v, target.pivot.y))), numField('Joint Y', () => target.pivot.y, (v) => editBoneSetup(target, () => setJoint(target, target.pivot.x, v))),
+        numField('Angle (°)', () => ((target.angle || 0) * 180) / Math.PI, (v) => editBoneSetup(target, () => (target.angle = (v * Math.PI) / 180))), numField('Length', () => target.len || 60, (v) => editBoneSetup(target, () => (target.len = Math.max(4, v))))),
       h('label', { class: 'field' }, 'Parent', parentSelect(target)),
+      (() => { const par = byId(target.parent); if (!par || !isBone(par)) return null;
+        return isConnected(target, par) ? h('p', { class: 'status' }, `✓ Joint connected to the tip of "${par.name}"`)
+          : h('div', { class: 'row wrap' }, h('span', { class: 'status grow' }, `Child of "${par.name}", joint not on its tip (dashed line)`), h('button', { class: 'btn small', onclick: () => { connectToParent(target); sim.reset(); changed(); renderAll(); } }, 'Connect to parent tip')); })(),
       h('div', { class: 'row wrap' }, h('button', { class: 'btn small', onclick: () => rename(target, b.querySelector(`.bone-row[data-id="${target.id}"] .t`) as HTMLElement) }, 'Rename'), h('button', { class: 'btn small danger', onclick: () => { removeNode(target); changed(); renderAll(); } }, 'Delete bone'), h('button', { class: 'btn small', onclick: () => showTab('movement') }, 'More motion settings'))));
   }
 }

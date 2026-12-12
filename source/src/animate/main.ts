@@ -1261,18 +1261,24 @@ function renderBones() {
   // step 2: bind
   const imgs = p.layers.filter((l) => !l.isGroup && !isBone(l));
   if (s && isBone(s)) {
-    const chips = h('div', { class: 'chips' });
-    for (const l of imgs) {
-      const bound = !!l.skin?.includes(s.id), rigid = l.parent === s.id;
-      chips.append(h('button', { class: 'chip' + (bound || rigid ? ' on' : ''), onclick: () => {
-        if (bound) { l.skin = l.skin!.filter((x) => x !== s.id); if (!l.skin.length) l.skin = undefined; }
-        else if (rigid) l.parent = null;
-        else bindTo(l, [s.id]);
-        changed(); renderAll();
-      } }, (bound ? '〰 ' : rigid ? '📌 ' : '') + l.name));
+    // compact: only what this bone moves, plus one dropdown to add more
+    const bound = imgs.filter((l) => l.skin?.includes(s.id) || l.parent === s.id);
+    const list = h('div', { class: 'bound-list' });
+    for (const l of bound) {
+      const rigid = l.parent === s.id;
+      list.append(h('div', { class: 'bound-row' }, h('span', { class: 'bk', title: rigid ? 'Attached rigidly' : 'Mesh: bends with the bone' }, rigid ? '📌' : '〰'), h('span', { class: 't' }, l.name),
+        h('button', { class: 'mini', title: 'Select this layer', onclick: () => select(l.id) }, 'Select'),
+        h('button', { class: 'mini danger', title: 'Unbind', 'aria-label': `Unbind ${l.name}`, onclick: () => {
+          if (rigid) l.parent = null; else { l.skin = l.skin!.filter((x) => x !== s.id); if (!l.skin.length) l.skin = undefined; }
+          changed(); renderAll();
+        } }, '✕')));
     }
-    b.append(section(`2 · Layers moved by "${s.name}"`, 'Tap a layer to bind it to this bone (〰 = mesh, it bends). Bind one layer to several bones of a chain and it bends smoothly between them. 📌 = attached rigidly (moves without bending). Tap again to unbind.', chips,
-      h('div', { class: 'row wrap' }, h('button', { class: 'btn small', onclick: () => autoBind() }, 'Auto-bind: layers under the bones'))));
+    if (!bound.length) list.append(h('p', { class: 'status' }, 'No layer bound yet.'));
+    const free = imgs.filter((l) => !bound.includes(l)).sort((x, y) => x.name.localeCompare(y.name, undefined, { numeric: true }));
+    const add = h('select', { class: 'bind-add' }, h('option', { value: '' }, `+ Bind a layer (${free.length})…`), ...free.map((l) => h('option', { value: l.id }, l.name + (l.skin?.length ? '  (already on other bones)' : ''))));
+    add.onchange = () => { const l = byId(add.value); if (l) { bindTo(l, [s.id]); changed(); renderAll(); toast(`${l.name} bound to ${s.name}`); } };
+    b.append(section(`2 · Layers moved by "${s.name}"`, 'Bound layers bend with the bone (〰). Bind the same layer to every bone of a chain and it bends smoothly between them. Use the dropdown to add a layer, ✕ to unbind. Auto-bind picks the layers that lie under the bones.', list,
+      h('div', { class: 'row wrap' }, add, h('button', { class: 'btn small', onclick: () => autoBind() }, 'Auto-bind'))));
   } else {
     b.append(section('2 · Bind layers', 'Select a bone (tap it on the picture or in the list above) to choose which layers it moves. Or select image layers in the list on the left and press Auto-bind: each gets bound to the bones that lie over it.',
       h('div', { class: 'row wrap' }, h('button', { class: 'btn small', onclick: () => autoBind() }, 'Auto-bind selected layers'))));

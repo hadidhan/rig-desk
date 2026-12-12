@@ -287,3 +287,7 @@ section.insp h3 { font-size: 13px; text-align: center; color: var(--ink); margin
 body.full .hud-top { display: none !important; }
 body.full .hud { opacity: .35; transition: opacity .2s; }
 body.full .hud:hover, body.full .hud:focus-within { opacity: 1; }
+.bound-list { display: grid; gap: 4px; margin-bottom: 6px; max-height: 180px; overflow-y: auto; }
+.bound-row { display: flex; gap: 6px; align-items: center; min-height: 34px; padding: 0 6px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel2); font-size: 13px; }
+.bound-row .t { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bind-add { flex: 1; min-height: 38px; }
